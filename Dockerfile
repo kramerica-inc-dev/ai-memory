@@ -94,3 +94,11 @@ RUN /app/mcp/.venv/bin/python /tmp/patch-reranker.py
 # as getzep/graphiti#1651; see patch-mcp-episode-tools.py.
 COPY patch-mcp-episode-tools.py /tmp/patch-mcp-episode-tools.py
 RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-episode-tools.py
+
+# GROUP-GRAPH-AWARE SEARCH TOOLS (FalkorDB): search_nodes/search_memory_facts searched
+# the shared driver's current graph (default_db or last-written group) instead of the
+# requested groups' graphs, silently returning empty results for every query. Same
+# defect class as the episode tools above; upstream: getzep/graphiti#1572 (open PR
+# for single-group read routing). See patch-mcp-search-tools.py.
+COPY patch-mcp-search-tools.py /tmp/patch-mcp-search-tools.py
+RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-search-tools.py
