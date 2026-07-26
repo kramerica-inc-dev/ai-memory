@@ -102,3 +102,13 @@ RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-episode-tools.py
 # for single-group read routing). See patch-mcp-search-tools.py.
 COPY patch-mcp-search-tools.py /tmp/patch-mcp-search-tools.py
 RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-search-tools.py
+
+# STRICT GROUP_ID (fail-closed): upstream add_memory falls back to the config default
+# group when the caller omits group_id, so a client that loses the argument writes into
+# GRAPHITI_GROUP_ID (here: main) while reporting success. Two episodes were misrouted
+# that way on 2026-07-25 by a client whose XML tool-call parser broke on angle brackets
+# in episode_body. The patch refuses such calls and refuses payloads still carrying
+# tool-call framing markers. Escape hatch: MCP_STRICT_GROUP_ID=false.
+# See patch-mcp-strict-group-id.py.
+COPY patch-mcp-strict-group-id.py /tmp/patch-mcp-strict-group-id.py
+RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-strict-group-id.py
