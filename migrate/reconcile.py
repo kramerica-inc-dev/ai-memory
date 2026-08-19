@@ -27,6 +27,17 @@ Global:
      means the consumer is stalled or the provider is degraded.
   7. reachability — FalkorDB must answer PING; an unreachable DB is CRITICAL
      (a monitoring run that cannot observe anything must not report green).
+  8. sanitizer reachability — the hygiene gate on the MCP write path is FAIL-CLOSED:
+     while the sanitizer is down every add_memory exhausts its retries and parks in
+     `aimem:dead`, so writing stops completely. The probe POSTs to /api/sanitize from
+     INSIDE the MCP container using that container's own SANITIZER_URL, so it crosses
+     exactly the hops the write path crosses (mcp → proxy → sanitizer); probing the
+     upstream host directly would stay green while the first hop is broken. CRITICAL
+     on a non-2xx/timeout.
+  9. throughput — the newest Episodic node across all namespaces. The graphs only show
+     what LANDED, and a broken write path looks exactly like a quiet period from there,
+     so the finding does not claim a cause: it prints queue depth, dead-letter depth and
+     the sanitizer outcome on the same line, which together separate the two.
 
 Artifact-level reconciliation (ledger vs landed chunks) lives in verify_index.py —
 run that alongside this when artifact completeness matters.
@@ -73,6 +84,45 @@ WRITER_LOCK = "aimem:writer-lock"
 HEARTBEAT = "aimem:heartbeat:consumer"
 BACKLOG_WARN = int(os.environ.get("QUEUE_BACKLOG_WARN", "50"))
 STALL_WARN = int(os.environ.get("CONSUMER_STALL_WARN", "600"))  # s; > worst-case episode
+TS_SENTINEL = "AIMEMTS|"
+# Days without a single new episode in ANY namespace before that is reported. NOT a guessed
+# number: measured over the created_at spread of the 887 episodes actually in the graphs
+# (2026-07-07 .. 2026-08-02, all 7 namespaces) — median gap 0.08h, p90 0.53h, p95 1.1h, and
+# the longest LEGITIMATE quiet stretch 5.1d (2026-07-15 .. 07-20, a holiday-shaped gap; 4
+# calendar days with no episode at all). 7d clears that stretch with margin while still
+# catching a stopped write path within a week — the 2026-08-02 sanitizer outage ran 16.6d
+# unnoticed because nothing here looked at throughput at all.
+STALE_WARN_D = float(os.environ.get("THROUGHPUT_STALE_WARN_DAYS", "7"))
+# Probe program, run INSIDE the MCP container so it inherits the write path's own
+# SANITIZER_URL/SANITIZER_DEPTH. It is passed to `python -c` inside a SINGLE-quoted shell
+# argument that must survive both `bash -c` and ssh, so the source must not contain a single
+# quote. Output contract: PROBE|<ok|off|bad|fail>|<url>|<detail>.
+PROBE_SRC = "\n".join((
+    "import json,os,sys,time,urllib.request",
+    "u=os.environ.get(\"SANITIZER_URL\",\"\").rstrip(\"/\")",
+    "d=os.environ.get(\"SANITIZER_DEPTH\",\"quick\")",
+    "if not u:",
+    "    print(\"PROBE|off||SANITIZER_URL empty\")",
+    "    sys.exit(0)",
+    "t=time.time()",
+    "try:",
+    "    rq=urllib.request.Request(u+\"/api/sanitize\",data=json.dumps("
+    "{\"text\":\"reconcile sanitizer probe\",\"depth\":d}).encode(\"utf-8\"),"
+    "headers={\"Content-Type\":\"application/json\"},method=\"POST\")",
+    "    with urllib.request.urlopen(rq,timeout=20) as r:",
+    "        body=json.loads(r.read().decode(\"utf-8\"))",
+    "        code=r.getcode()",
+    "    ms=int((time.time()-t)*1000)",
+    "    if \"sanitized\" in body:",
+    "        print(\"PROBE|ok|%s|HTTP %s in %dms, depth=%s\"%(u,code,ms,d))",
+    "    else:",
+    "        print(\"PROBE|bad|%s|HTTP %s in %dms, response has no sanitized field\""
+    "%(u,code,ms))",
+    "except Exception as e:",
+    "    ms=int((time.time()-t)*1000)",
+    "    print(\"PROBE|fail|%s|%s: %s (after %dms)\"%(u,type(e).__name__,"
+    "\" \".join(str(e).split()).replace(\"|\",\"/\")[:120],ms))",
+))
 
 
 def _onhost(cmd: str, timeout: int = 40) -> str:
@@ -102,15 +152,82 @@ def _graph_count(graph: str, query: str) -> int | None:
     return None
 
 
+_MCP_ENV: dict[str, str] | None = None
+
+
+def _mcp_env() -> dict[str, str]:
+    """Environment of the live MCP container — the write path's OWN view of its config.
+    Cached: the embedder check and the sanitizer probe both read from it."""
+    global _MCP_ENV
+    if _MCP_ENV is None:
+        _MCP_ENV = {}
+        for line in _onhost(f"{DOCKER} exec {MCP_SVC} printenv 2>/dev/null").splitlines():
+            key, sep, val = line.partition("=")
+            if sep and key not in _MCP_ENV:
+                _MCP_ENV[key] = val
+    return _MCP_ENV
+
+
 def _live_embedder() -> str:
-    env = _onhost(f"{DOCKER} exec {MCP_SVC} printenv 2>/dev/null")
-    model = dims = ""
-    for line in env.splitlines():
-        if line.startswith("EMBEDDER_MODEL="):
-            model = line.split("=", 1)[1]
-        elif line.startswith("EMBEDDER_DIMENSIONS="):
-            dims = line.split("=", 1)[1]
+    env = _mcp_env()
+    model, dims = env.get("EMBEDDER_MODEL", ""), env.get("EMBEDDER_DIMENSIONS", "")
     return f"{model}/{dims}" if model and dims else ""
+
+
+def _parse_ts(s: str) -> datetime | None:
+    """ISO-8601 (with or without Z/offset) or epoch seconds/millis → aware UTC datetime."""
+    s = s.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    try:
+        v = float(s)
+        if v > 1e12:  # epoch millis
+            v /= 1000.0
+        return datetime.fromtimestamp(v, tz=timezone.utc)
+    except (ValueError, OSError):
+        return None
+
+
+def _sanitizer_probe() -> tuple[str, str, str]:
+    """POST /api/sanitize from inside the MCP container → (status, url, detail).
+
+    status: ok | off (gate disabled) | bad (2xx, wrong body) | fail (non-2xx/timeout) |
+    unknown (the probe itself could not run — never reported as green).
+    """
+    # The app's own interpreter first; the bare names are a fallback for a rebased image.
+    for py in ("/app/mcp/.venv/bin/python", "python3", "python"):
+        out = _onhost(f"{DOCKER} exec {MCP_SVC} {py} -c '{PROBE_SRC}' 2>/dev/null", timeout=45)
+        for line in out.splitlines():
+            if line.startswith("PROBE|"):
+                parts = line.split("|", 3)
+                if len(parts) == 4:
+                    return parts[1], parts[2], parts[3].strip()
+    return ("unknown", _mcp_env().get("SANITIZER_URL", ""),
+            f"no interpreter answered in {MCP_SVC}")
+
+
+def _newest_episode(groups: list[str]) -> tuple[datetime | None, str]:
+    """Newest Episodic node over ALL namespaces → (timestamp, group)."""
+    # Sentinel split as 'AIMEM' + 'TS|' for the same reason as in invalidation_digest.py:
+    # redis-cli echoes the column header, so a contiguous sentinel could match itself.
+    q = ("MATCH (e:Episodic) WHERE e.created_at IS NOT NULL "
+         "RETURN 'AIMEM' + 'TS|' + toString(e.created_at) AS ts ORDER BY ts DESC LIMIT 1")
+    best: tuple[datetime | None, str] = (None, "")
+    for g in groups:
+        for line in _redis(f'GRAPH.QUERY {g} "{q}"').splitlines():
+            i = line.find(TS_SENTINEL)
+            if i < 0:
+                continue
+            ts = _parse_ts(line[i + len(TS_SENTINEL):].rstrip().rstrip('"'))
+            if ts and (best[0] is None or ts > best[0]):
+                best = (ts, g)
+            break
+    return best
 
 
 def main(argv) -> int:
@@ -181,6 +298,46 @@ def main(argv) -> int:
                 findings += 1
         except Exception:  # noqa: BLE001
             pass
+
+    # hygiene gate — the sanitizer sits IN the MCP write path and is fail-closed, so while
+    # it is down every add_memory quietly turns into a dead-letter instead of a graph write.
+    san_state, san_url, san_detail = _sanitizer_probe()
+    if san_state == "ok":
+        print(f"  ✓ sanitizer reachable ({san_url}/api/sanitize — {san_detail})")
+    elif san_state == "off":
+        print("  · hygiene gate OFF: SANITIZER_URL empty in the MCP container — episodes are "
+              "ingested UNSANITIZED (secrets/PII reach the extraction LLM and the graph)")
+        findings += 1
+    elif san_state == "unknown":
+        print(f"  ✗ SANITIZER UNOBSERVED: {san_detail} — the gate's state is unknown, which "
+              f"must not read as green (see check 8)")
+        findings += 1
+    else:
+        print(f"  ✗ SANITIZER {'BROKEN' if san_state == 'bad' else 'UNREACHABLE'}: "
+              f"{san_url}/api/sanitize — {san_detail} — the write path is fail-closed, so "
+              f"every add_memory exhausts its retries and parks in {DEAD_STREAM}")
+        critical += 1
+
+    # throughput — nothing landing is the failure mode the other invariants cannot see: they
+    # all hold perfectly on a graph that simply stopped growing.
+    newest, newest_group = _newest_episode(groups)
+    if newest is None:
+        print("  ✗ THROUGHPUT UNKNOWN: no Episodic node with a parseable created_at in any "
+              "namespace — cannot tell whether anything is landing")
+        findings += 1
+    else:
+        age_d = (datetime.now(timezone.utc) - newest).total_seconds() / 86400
+        stamp = newest.strftime("%Y-%m-%dT%H:%MZ")
+        if age_d > STALE_WARN_D:
+            print(f"  ✗ NO THROUGHPUT: no episode landed in any namespace for {age_d:.1f}d "
+                  f"(> {STALE_WARN_D:g}d) — newest={stamp} ({newest_group}); "
+                  f"queue={queued if queued is not None else '?'} "
+                  f"dead-letter={dead if dead is not None else '?'} "
+                  f"sanitizer={san_state} — a broken write path and a quiet period look "
+                  f"identical from the graph; these three tell them apart")
+            findings += 1
+        else:
+            print(f"  ✓ throughput: newest episode {age_d:.1f}d ago ({stamp}, {newest_group})")
 
     # persistence health — with stop-writes-on-bgsave-error=no a failed save no longer blocks
     # writes (nor warns), so a failing BGSAVE/AOF would otherwise be invisible. Surface it here.
