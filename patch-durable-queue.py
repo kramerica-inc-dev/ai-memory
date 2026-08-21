@@ -28,7 +28,11 @@ NEW = (
 
 def main() -> int:
     src = open(PATH, encoding="utf-8").read()
-    if "entity_types=graphiti_service.entity_types" in src:
+    # De guard moet testen op de VOLLEDIGE doelregel, niet op een fragment. Tot 2026-08-21
+    # zocht hij naar "entity_types=graphiti_service.entity_types", en die string staat in het
+    # pristine 0.28.2-bestand al in de add_episode-aanroep van add_memory — dus de patch
+    # meldde altijd "al gepatcht" en heeft nooit iets gedaan.
+    if "queue_service.initialize(graphiti_client, entity_types=" in src:
         print("graphiti_mcp_server.py: initialize al gepatcht")
         return 0
     n = src.count(OLD)
