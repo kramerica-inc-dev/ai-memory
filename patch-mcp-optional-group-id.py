@@ -73,7 +73,11 @@ Four further sites read config.graphiti.group_id and are patched here as well:
      empty list"), unreachable as long as a default group exists. Without one it turns
      every unfiltered call into a confident "No episodes found" over a populated
      graph: the same silent-empty failure patch-mcp-search-tools.py removed from
-     search. It now fans out over all graphs the same way.
+     search. It now fans out over all graphs the same way, and since 2026-08-21
+     interleaves the per-graph lists (merge_episodes, added by
+     patch-mcp-episode-tools.py, which runs earlier in the Dockerfile) instead of
+     appending them — appending and then cutting to max_episodes gave the first graph
+     the whole budget.
   4. The two startup log lines, which would otherwise print 'group_id: None' — the
      one place an operator looks to see whether the fan-out is actually armed.
 
@@ -169,20 +173,22 @@ SERVER_NEW_EPISODES = (
     '            # always configured. Without one, an unfiltered get_episodes() would\n'
     '            # report "No episodes found" over a populated graph. Fan out over\n'
     '            # every graph instead, as patch-mcp-search-tools.py does; per-graph\n'
-    '            # failures degrade to partial results. The cap is applied in graph\n'
-    '            # order, exactly like the explicit-groups branch above.\n'
-    '            episodes = []\n'
+    '            # failures degrade to partial results. The lists are interleaved by\n'
+    '            # merge_episodes (imported in the branch above), so max_episodes is\n'
+    '            # spread over the graphs instead of being filled by whichever graph\n'
+    '            # list_graphs() happens to name first.\n'
+    '            per_graph_episodes = []\n'
     '            for graph_name in await client.driver.client.list_graphs():\n'
     '                group_driver = client.driver.clone(database=graph_name)\n'
     '                try:\n'
-    '                    episodes.extend(\n'
+    '                    per_graph_episodes.append(\n'
     '                        await EpisodicNode.get_by_group_ids(\n'
     '                            group_driver, [graph_name], limit=max_episodes\n'
     '                        )\n'
     '                    )\n'
     '                except Exception as group_error:  # noqa: BLE001 - partial results\n'
     "                    logger.warning(f'get_episodes failed for graph {graph_name}: {group_error}')\n"
-    '            episodes = episodes[:max_episodes]\n'
+    '            episodes = merge_episodes(per_graph_episodes, limit=max_episodes)\n'
 )
 
 SERVER_OLD_LOG_INIT = (

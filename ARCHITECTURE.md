@@ -113,6 +113,17 @@ your provider; keep, adjust, or drop them:
   `clear_graph` in particular had an operator-precedence bug that dropped an *explicit*
   `group_ids` argument once no default existed. Deployments that want a default namespace
   keep setting it in `config.yaml` or the env var. See `patch-mcp-optional-group-id.py`.
+- **Cross-graph merge for the read tools** — with one graph per group, a group-graph-aware read
+  produces one result list per graph. Appending those and cutting back to the requested maximum
+  gave the first graph in `list_graphs()` order the entire budget: measured 2026-08-21, an
+  unfiltered fact search returned eight rows from one namespace for a question whose answer sat
+  in another, which reads as an answer where the pre-fan-out behaviour at least read as "I do not
+  know". Per-graph RRF ranks cannot fix it — they are rank-derived, so every graph's best hit
+  scores the same regardless of relevance. The lists are now interleaved round-robin and ordered
+  on cosine similarity against the embeddings already stored in the graph, which do share one
+  vector space across graphs; an optional cross-encoder pass is env-gated
+  (`MCP_SEARCH_RERANK_CANDIDATES`, default off — it is ~0.6 s per candidate on a small host).
+  `get_episodes` carries no query and gets the interleave alone. See `mcp_search_merge.py`.
 
 ## Durability notes
 

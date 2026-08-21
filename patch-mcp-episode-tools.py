@@ -14,7 +14,11 @@ Reported upstream by us as getzep/graphiti#1651 (the handlers bypass the
 handle_multiple_group_ids decorator, so the pending decorator fixes do not cover
 them). This patch is the deployment-side fix until upstream lands one:
 
-1. get_episodes: clone the driver per requested group and query that group's graph.
+1. get_episodes: clone the driver per requested group and query that group's graph,
+   and interleave the per-group lists instead of appending them (2026-08-21: the
+   appended list was cut back to max_episodes, so the first group filled the budget
+   and the rest were invisible — the merge defect the search tools had; there is no
+   query to rank on here, so a fair round-robin is the whole fix).
 2. delete_episode: accept an optional group_id; when absent, scan all graphs for the
    uuid (cheap: one indexed lookup per graph) before deleting via the right driver.
 
@@ -82,26 +86,38 @@ NEW_DELETE_BODY = (
 )
 
 OLD_GET_EPISODES = (
+    "        # Get episodes from the driver directly\n"
+    "        from graphiti_core.nodes import EpisodicNode\n"
+    "\n"
     "        if effective_group_ids:\n"
     "            episodes = await EpisodicNode.get_by_group_ids(\n"
     "                client.driver, effective_group_ids, limit=max_episodes\n"
     "            )\n"
 )
 NEW_GET_EPISODES = (
+    "        # Get episodes from the driver directly\n"
+    "        from graphiti_core.nodes import EpisodicNode\n"
+    "\n"
+    "        from mcp_search_merge import merge_episodes\n"
+    "\n"
     "        if effective_group_ids:\n"
     "            # PATCH (ai-memory): on FalkorDB every group_id is its own graph; the\n"
     "            # shared driver stays bound to default_db (or the last-written group),\n"
     "            # so querying it with a group filter finds nothing. Clone the driver per\n"
     "            # group and query that group's graph. Upstream: getzep/graphiti#1651.\n"
-    "            episodes = []\n"
+    "            # The per-group lists are interleaved rather than appended: cutting an\n"
+    "            # appended list back to max_episodes handed the first group every slot\n"
+    "            # and made the other groups invisible (same defect the search tools had,\n"
+    "            # measured 2026-08-21; see mcp_search_merge.py).\n"
+    "            per_graph_episodes = []\n"
     "            for effective_group_id in effective_group_ids:\n"
     "                group_driver = client.driver.clone(database=effective_group_id)\n"
-    "                episodes.extend(\n"
+    "                per_graph_episodes.append(\n"
     "                    await EpisodicNode.get_by_group_ids(\n"
     "                        group_driver, [effective_group_id], limit=max_episodes\n"
     "                    )\n"
     "                )\n"
-    "            episodes = episodes[:max_episodes]\n"
+    "            episodes = merge_episodes(per_graph_episodes, limit=max_episodes)\n"
 )
 
 

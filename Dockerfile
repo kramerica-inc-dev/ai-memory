@@ -88,6 +88,16 @@ COPY infinity_reranker_client.py /app/mcp/src/infinity_reranker_client.py
 COPY patch-reranker.py /tmp/patch-reranker.py
 RUN /app/mcp/.venv/bin/python /tmp/patch-reranker.py
 
+# CROSS-GRAPH MERGE for the read tools below. With one graph per group, every
+# group-graph-aware read produces one result list per graph, and appending those and
+# cutting back to the requested maximum gives the first graph in list_graphs() order
+# the entire budget — measured 2026-08-21, when an unfiltered fact search returned
+# eight `trading` rows for a question whose answer sits in `tooling`. This module
+# interleaves the graphs and orders the result on cosine similarity against the
+# embeddings already stored in the graph (RRF ranks are per-graph and not comparable);
+# an optional cross-encoder pass is env-gated. See mcp_search_merge.py.
+COPY mcp_search_merge.py /app/mcp/src/mcp_search_merge.py
+
 # GROUP-GRAPH-AWARE EPISODE TOOLS (FalkorDB): get_episodes/delete_episode queried the
 # shared driver's current graph (default_db or last-written group) instead of the
 # requested group's graph, reporting existing episodes as missing. Reported upstream
