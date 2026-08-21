@@ -112,3 +112,15 @@ RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-search-tools.py
 # See patch-mcp-strict-group-id.py.
 COPY patch-mcp-strict-group-id.py /tmp/patch-mcp-strict-group-id.py
 RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-strict-group-id.py
+
+# OPTIONAL GROUP_ID (no default namespace): every read tool falls back to
+# config.graphiti.group_id when the caller passes no group_ids, so while that default is
+# set the fan-out-over-all-graphs branch of the search patch above is unreachable and an
+# unfiltered search reads exactly one graph. Emptying GRAPHITI_GROUP_ID crashed the
+# container instead: config/schema.py declared `group_id: str` while the config loader
+# turns a blank value into None (ValidationError -> restart loop, seen 2026-08-20). The
+# field becomes `str | None = None` with blank-to-None normalisation; clear_graph,
+# add_memory, get_episodes and the startup log lines are made None-safe in the same
+# patch. See patch-mcp-optional-group-id.py.
+COPY patch-mcp-optional-group-id.py /tmp/patch-mcp-optional-group-id.py
+RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-optional-group-id.py

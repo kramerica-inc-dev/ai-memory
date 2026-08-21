@@ -103,6 +103,16 @@ your provider; keep, adjust, or drop them:
   getzep/graphiti#1651). The handlers now clone the driver per group; `delete_episode` gains
   an optional `group_id` and otherwise scans graphs for the uuid. See
   `patch-mcp-episode-tools.py`.
+- **Optional group_id (no default namespace)** — every read tool falls back to
+  `config.graphiti.group_id` when the caller passes no `group_ids`, so a configured default
+  makes the group-graph fan-out unreachable and an unfiltered read returns whatever lives in
+  that one graph. Emptying the env var was not possible: the config loader turns a blank
+  value into `None` while the field was declared `str`, so the server refused to start. The
+  field is now `str | None = None` (blank normalised to `None`), and `clear_graph`,
+  `add_memory`, `get_episodes` and the startup log lines handle the absent default —
+  `clear_graph` in particular had an operator-precedence bug that dropped an *explicit*
+  `group_ids` argument once no default existed. Deployments that want a default namespace
+  keep setting it in `config.yaml` or the env var. See `patch-mcp-optional-group-id.py`.
 
 ## Durability notes
 
