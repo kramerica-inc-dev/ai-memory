@@ -34,10 +34,15 @@ Global:
      exactly the hops the write path crosses (mcp → proxy → sanitizer); probing the
      upstream host directly would stay green while the first hop is broken. CRITICAL
      on a non-2xx/timeout.
-  9. throughput — the newest Episodic node across all namespaces. The graphs only show
-     what LANDED, and a broken write path looks exactly like a quiet period from there,
-     so the finding does not claim a cause: it prints queue depth, dead-letter depth and
-     the sanitizer outcome on the same line, which together separate the two.
+  9. throughput — the newest Episodic node across all namespaces, next to the arrival
+     time of the newest queue entry (XINFO STREAM last-generated-id, which survives the
+     entry being consumed). The graphs only show what LANDED; the queue's high-water mark
+     shows what was SENT. Together they separate the two silences: nothing sent for as
+     long as nothing landed is a client-side quiet period (2026-09-24 .. 10-09: 14.7d
+     without a single add_memory call, the path itself intact), while entries that
+     arrived but never landed anywhere is a broken write path. Graphs outside the
+     mapping (test/canary) count as proof of a working path when they received the
+     newest landing.
 
 Artifact-level reconciliation (ledger vs landed chunks) lives in verify_index.py —
 run that alongside this when artifact completeness matters.
@@ -64,7 +69,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -93,6 +98,10 @@ TS_SENTINEL = "AIMEMTS|"
 # catching a stopped write path within a week — the 2026-08-02 sanitizer outage ran 16.6d
 # unnoticed because nothing here looked at throughput at all.
 STALE_WARN_D = float(os.environ.get("THROUGHPUT_STALE_WARN_DAYS", "7"))
+# Grace between an entry ARRIVING in the queue and it LANDING somewhere before the gap is
+# read as a broken path: an episode takes 1-4 min end to end (sanitizer, extraction, dedup);
+# a dead-letter takes 5 attempts with backoff, up to ~15 min. 1h clears both with margin.
+ENQUEUE_LAND_GRACE_S = int(os.environ.get("ENQUEUE_LAND_GRACE_S", "3600"))
 # Probe program, run INSIDE the MCP container so it inherits the write path's own
 # SANITIZER_URL/SANITIZER_DEPTH. It is passed to `python -c` inside a SINGLE-quoted shell
 # argument that must survive both `bash -c` and ssh, so the source must not contain a single
@@ -230,6 +239,30 @@ def _newest_episode(groups: list[str]) -> tuple[datetime | None, str]:
     return best
 
 
+def _last_enqueue() -> datetime | None:
+    """Arrival time of the newest entry ever added to the queue stream → aware UTC datetime.
+
+    Read from XINFO STREAM's last-generated-id (<epoch-ms>-<seq>): the stream keeps that
+    high-water mark after the entry is consumed (the consumer XACKs and XDELs every entry,
+    so XLEN is 0 almost always), which makes it the only durable trace of the last
+    add_memory/enqueue call. A DEL of the whole stream (memctl wipe) resets it to 0-0 → None.
+    """
+    lines = [ln.strip() for ln in _redis(f"XINFO STREAM {QUEUE_STREAM}").splitlines()]
+    for i, ln in enumerate(lines):
+        if ln == "last-generated-id" and i + 1 < len(lines):
+            ms = lines[i + 1].split("-", 1)[0]
+            if ms.isdigit() and int(ms) > 0:
+                return datetime.fromtimestamp(int(ms) / 1000.0, tz=timezone.utc)
+            return None
+    return None
+
+
+def _all_graphs() -> list[str]:
+    """Every graph FalkorDB holds — mapped namespaces, test/canary graphs and strays alike."""
+    return [ln.strip() for ln in _redis("GRAPH.LIST").splitlines()
+            if ln.strip() and not ln.startswith("(")]
+
+
 def main(argv) -> int:
     ap = argparse.ArgumentParser(description="Self-heal checks for the memory graphs.")
     ap.add_argument("--fix", action="store_true", help="sweep orphaned entities")
@@ -320,24 +353,53 @@ def main(argv) -> int:
 
     # throughput — nothing landing is the failure mode the other invariants cannot see: they
     # all hold perfectly on a graph that simply stopped growing.
+    now = datetime.now(timezone.utc)
     newest, newest_group = _newest_episode(groups)
+    last_enq = _last_enqueue()
+    enq_txt = (f"last enqueue {(now - last_enq).total_seconds() / 86400:.1f}d ago "
+               f"({last_enq.strftime('%Y-%m-%dT%H:%MZ')})" if last_enq
+               else "last enqueue unknown (queue stream recreated)")
     if newest is None:
         print("  ✗ THROUGHPUT UNKNOWN: no Episodic node with a parseable created_at in any "
-              "namespace — cannot tell whether anything is landing")
+              f"namespace — cannot tell whether anything is landing; {enq_txt}")
         findings += 1
     else:
-        age_d = (datetime.now(timezone.utc) - newest).total_seconds() / 86400
+        age_d = (now - newest).total_seconds() / 86400
         stamp = newest.strftime("%Y-%m-%dT%H:%MZ")
         if age_d > STALE_WARN_D:
+            # The mapped namespaces stopped growing. Which silence is it? The queue's
+            # high-water mark says whether anything was SENT at all, and a landing in a
+            # graph outside the mapping (test/canary) proves the path even while the mapped
+            # namespaces received nothing. 2026-09-24 .. 10-09 was the first kind: 14.7d of
+            # NO THROUGHPUT with every component intact, because no session called add_memory.
+            extra = [g for g in _all_graphs() if g not in groups]
+            newest_x, newest_x_group = _newest_episode(extra) if extra else (None, "")
+            landed_any = max((t for t in (newest, newest_x) if t), default=None)
+            if last_enq is None:
+                verdict = "cause UNDECIDED: last enqueue unknown (queue stream was recreated)"
+            elif (now - last_enq).total_seconds() / 86400 > STALE_WARN_D:
+                verdict = ("nothing was SENT either → client-side quiet period: no add_memory "
+                           "call reached the queue since then; the write path is unexercised, "
+                           "not proven broken (a test episode in a test group settles it)")
+            elif landed_any and landed_any >= last_enq - timedelta(seconds=ENQUEUE_LAND_GRACE_S):
+                verdict = (f"recent entries DID land, outside the mapping "
+                           f"({newest_x_group} {newest_x.strftime('%Y-%m-%dT%H:%MZ')}) → the "
+                           f"write path works; the mapped namespaces simply received nothing")
+            elif (now - last_enq).total_seconds() < ENQUEUE_LAND_GRACE_S:
+                verdict = "newest entry is still within the landing grace window — recheck later"
+            else:
+                verdict = ("entries ARRIVED but nothing landed anywhere since → WRITE PATH "
+                           "BROKEN or every entry parked: check dead-letter, consumer "
+                           "heartbeat, sanitizer and the graphiti-mcp log")
             print(f"  ✗ NO THROUGHPUT: no episode landed in any namespace for {age_d:.1f}d "
-                  f"(> {STALE_WARN_D:g}d) — newest={stamp} ({newest_group}); "
+                  f"(> {STALE_WARN_D:g}d) — newest={stamp} ({newest_group}); {enq_txt}; "
                   f"queue={queued if queued is not None else '?'} "
                   f"dead-letter={dead if dead is not None else '?'} "
-                  f"sanitizer={san_state} — a broken write path and a quiet period look "
-                  f"identical from the graph; these three tell them apart")
+                  f"sanitizer={san_state} — {verdict}")
             findings += 1
         else:
-            print(f"  ✓ throughput: newest episode {age_d:.1f}d ago ({stamp}, {newest_group})")
+            print(f"  ✓ throughput: newest episode {age_d:.1f}d ago ({stamp}, {newest_group}); "
+                  f"{enq_txt}")
 
     # persistence health — with stop-writes-on-bgsave-error=no a failed save no longer blocks
     # writes (nor warns), so a failing BGSAVE/AOF would otherwise be invisible. Surface it here.
