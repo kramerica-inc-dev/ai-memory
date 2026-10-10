@@ -43,6 +43,17 @@ Global:
      arrived but never landed anywhere is a broken write path. Graphs outside the
      mapping (test/canary) count as proof of a working path when they received the
      newest landing.
+ 10. container liveness — the MCP container must be running AND healthy, its log stream
+     must still flow, and its health probes must not pile up. The only check here that looks
+     at the process itself instead of at what it wrote: on 2026-10-07 22:05 CEST the Synology
+     `db` log driver wedged after a large `docker logs` read, every line was lost from then
+     on while the container stayed healthy and every graph invariant held, until the pipes
+     between the process and the daemon filled (2026-10-10 09:35) and the server blocked on
+     a write — healthchecks dead, MCP 502, add_memory lost. A silent log window is the
+     2.5-day warning that preceded that outage; a hung `docker logs`/`docker inspect` on this
+     one container while `docker ps` works is the daemon-side signature of the same wedge.
+     Unhealthy/not running = CRITICAL (every add_memory fails); silent/hung stream and
+     piled-up probes = findings.
 
 Artifact-level reconciliation (ledger vs landed chunks) lives in verify_index.py —
 run that alongside this when artifact completeness matters.
@@ -102,6 +113,15 @@ STALE_WARN_D = float(os.environ.get("THROUGHPUT_STALE_WARN_DAYS", "7"))
 # read as a broken path: an episode takes 1-4 min end to end (sanitizer, extraction, dedup);
 # a dead-letter takes 5 attempts with backoff, up to ~15 min. 1h clears both with margin.
 ENQUEUE_LAND_GRACE_S = int(os.environ.get("ENQUEUE_LAND_GRACE_S", "3600"))
+# Check 10 — `docker logs --since` window. The image's healthcheck (curl /health every 10s)
+# writes one access line per probe, so a running, healthy container emits >= 90 lines per
+# 15 minutes on stdout alone; 0 lines in that window means the daemon stopped persisting
+# this container's output. Widen it if the access log is ever silenced for /health.
+MCP_LOG_WINDOW = os.environ.get("MCP_LOG_WINDOW", "15m")
+# Health probes docker could not reap pile up inside the container once the server stops
+# answering (375 in a row on 2026-10-10, each a live curl); more than a few concurrent
+# probes = the server is not answering, whatever the health status says right now.
+MCP_PROBE_PILEUP = int(os.environ.get("MCP_PROBE_PILEUP", "3"))
 # Probe program, run INSIDE the MCP container so it inherits the write path's own
 # SANITIZER_URL/SANITIZER_DEPTH. It is passed to `python -c` inside a SINGLE-quoted shell
 # argument that must survive both `bash -c` and ssh, so the source must not contain a single
@@ -218,6 +238,85 @@ def _sanitizer_probe() -> tuple[str, str, str]:
                     return parts[1], parts[2], parts[3].strip()
     return ("unknown", _mcp_env().get("SANITIZER_URL", ""),
             f"no interpreter answered in {MCP_SVC}")
+
+
+def _mcp_liveness() -> list[tuple[str, str]]:
+    """Check 10 → [(severity, line)], severity in ok | finding | critical.
+
+    Every docker call is bounded by `timeout`: on the wedged log driver of 2026-10-07..10
+    `docker logs` and `docker inspect` of this ONE container hung forever while `docker ps`
+    kept answering, so a hang is reported as a finding, never silently skipped.
+    """
+    out: list[tuple[str, str]] = []
+    raw = _onhost(f"timeout 20 {DOCKER} inspect --format '{{{{json .State}}}}' {MCP_SVC} 2>/dev/null",
+                  timeout=30)
+    state: dict = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                state = json.loads(line)
+            except ValueError:
+                state = {}
+            break
+    if not state:
+        out.append(("finding",
+                    f"✗ MCP UNOBSERVABLE: `{DOCKER} inspect {MCP_SVC}` answered nothing within "
+                    f"20s — a hung inspect on this one container while `docker ps` works is the "
+                    f"daemon-side signature of a wedged log driver (2026-10-10): the container "
+                    f"lock is held in Reset()->LogDriver.Close(); only a daemon restart frees it"))
+        return out
+    status = state.get("Status", "?")
+    health = state.get("Health") or {}
+    hstatus, streak = health.get("Status", "-"), health.get("FailingStreak", 0)
+    if status != "running":
+        out.append(("critical", f"✗ MCP NOT RUNNING: {MCP_SVC} state={status} — every add_memory "
+                                f"and every search fails until it is started"))
+        return out
+    if hstatus not in ("healthy", "-"):
+        out.append(("critical", f"✗ MCP UNHEALTHY: {MCP_SVC} health={hstatus} failing_streak="
+                                f"{streak} — the server is not answering /health; add_memory "
+                                f"fails (502 via caddy). On 2026-10-10 this meant a process "
+                                f"blocked on a full stdout pipe: check `{DOCKER} top {MCP_SVC}` "
+                                f"for piled-up curl probes and /proc/<pid>/task/*/wchan for "
+                                f"pipe_wait before restarting anything"))
+    else:
+        out.append(("ok", f"✓ mcp container: {status}/{hstatus}"))
+
+    # log stream — rc=124 is `timeout` killing a hung `docker logs`; 0 lines = silent.
+    res = _onhost(
+        f"o=$(timeout 60 {DOCKER} logs --since {MCP_LOG_WINDOW} {MCP_SVC} 2>&1); rc=$?; "
+        f"printf 'LOGPROBE rc=%s lines=%s\\n' \"$rc\" \"$(printf '%s' \"$o\" | grep -c .)\"",
+        timeout=80)
+    m = re.search(r"LOGPROBE rc=(\d+) lines=(\d+)", res)
+    if not m:
+        out.append(("finding", f"✗ MCP LOG STREAM UNOBSERVED: the `{DOCKER} logs` probe itself "
+                               f"did not run (ssh/host error) — not green until it does"))
+    elif m.group(1) == "124":
+        out.append(("finding", f"✗ MCP LOG STREAM HUNG: `{DOCKER} logs --since {MCP_LOG_WINDOW} "
+                               f"{MCP_SVC}` gave no answer within 60s — the log driver of this "
+                               f"container is wedged (2026-10-07..10 signature); lines are being "
+                               f"lost NOW and the server blocks on write once the pipes fill "
+                               f"(~8h at idle volume): recreate graphiti-mcp before that"))
+    elif int(m.group(2)) == 0:
+        out.append(("finding", f"✗ MCP LOG STREAM SILENT: 0 lines in the last {MCP_LOG_WINDOW} "
+                               f"while the container is running and the healthcheck probes every "
+                               f"10s — the daemon stopped persisting this container's output "
+                               f"(2026-10-07 22:05 .. 10-10 12:37 looked exactly like this): "
+                               f"lines are being lost NOW and the server blocks on write once "
+                               f"the pipes fill (~8h at idle volume): recreate graphiti-mcp"))
+    else:
+        out.append(("ok", f"✓ mcp log stream: {m.group(2)} lines in the last {MCP_LOG_WINDOW}"))
+
+    # health-probe pile-up — docker does not reap a curl that outlives the probe timeout.
+    top = _onhost(f"timeout 20 {DOCKER} top {MCP_SVC} -eo pid,args 2>/dev/null", timeout=30)
+    probes = sum(1 for ln in top.splitlines()[1:]
+                 if ln.split(None, 1)[-1].lstrip().startswith("curl "))
+    if probes > MCP_PROBE_PILEUP:
+        out.append(("finding", f"✗ MCP HEALTH PROBES PILING UP: {probes} concurrent curl probes "
+                               f"inside {MCP_SVC} (> {MCP_PROBE_PILEUP}) — the server is not "
+                               f"answering /health in time; see the UNHEALTHY note above"))
+    return out
 
 
 def _newest_episode(groups: list[str]) -> tuple[datetime | None, str]:
@@ -350,6 +449,15 @@ def main(argv) -> int:
               f"{san_url}/api/sanitize — {san_detail} — the write path is fail-closed, so "
               f"every add_memory exhausts its retries and parks in {DEAD_STREAM}")
         critical += 1
+
+    # container liveness — the process itself, not what it wrote: every invariant above held
+    # for the 2.5 days the log driver was wedged (2026-10-07..10) and the MCP then went 502.
+    for sev, line in _mcp_liveness():
+        print(f"  {line}")
+        if sev == "critical":
+            critical += 1
+        elif sev == "finding":
+            findings += 1
 
     # throughput — nothing landing is the failure mode the other invariants cannot see: they
     # all hold perfectly on a graph that simply stopped growing.
