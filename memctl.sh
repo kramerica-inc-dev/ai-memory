@@ -31,6 +31,28 @@
 #   CLIENT_MCP_NAME  MCP server name in the client configs (default: memory).
 #   CLIENT_CONFIGS   client config files `route` rewrites, separated by ':' (default: ~/.claude.json and
 #                    the Claude Desktop config). Only the URL of CLIENT_MCP_NAME changes; a backup is kept.
+#   PRODUCTION     1 = this target is production. switch, reindex and wipe are then refused, and so
+#                  are a render of another profile than the one running and an `up` that would
+#                  recreate a container (profile, env or images differ from what runs) — unless
+#                  --productie is given. Read-only commands (status, doctor, drift, route) stay free.
+#   PROEF_TARGET   the trial target (memctl.d/<name>.conf) named in that refusal; proef-clone and
+#                  proef-opruimen move to it when they are started on a PRODUCTION target.
+#
+#   Trial clone (proef-clone / proef-opruimen): a copy of a production Proxmox LXC on its own CT,
+#   driven from this machine over ssh. Set these in the trial target's conf:
+#   PROXMOX_HOST   ssh target of the Proxmox node ("root@10.0.0.2"); PROXMOX_SSH_OPTS (default MEMORY_SSH_OPTS)
+#   PROD_VMID      the production CT;  PROEF_VMID  the clone
+#   PROEF_IP       the clone's address in CIDR ("10.0.0.91/24"); PROEF_GW (default: the production gateway)
+#   PROEF_HOSTNAME hostname of the clone;  PROEF_TAGS  Proxmox tags (default "proef"; the IP is added)
+#   PROEF_SNAPSHOT temporary snapshot name on PROD_VMID (default memctl-proef);  PROEF_STORAGE (default: same)
+#   PROEF_WIPE_DIRS      dirs emptied in the clone before its first start (e.g. /var/lib/tailscale)
+#   PROEF_EMPTY_FILES    files truncated there; globs allowed (e.g. /etc/app/kuma/*.url)
+#   PROEF_DISABLE_UNITS  systemd units disabled and stopped there, masked where possible; globs allowed
+#   PROEF_BACKUP_EXCLUDE 1 (default): add PROEF_VMID to `exclude` of every vzdump job with all=1, and
+#                        take it out again in proef-opruimen
+#   PROEF_HOOK     optional script (relative to this dir), called as `<hook> check|added|removed <vmid>`
+#                  with PROXMOX_HOST/PROXMOX_SSH_OPTS in its env (e.g. a monitoring exclude list)
+#   PROEF_GIT_REMOTE  optional: git remote added for the clone's checkout (rendered mode pushes code)
 #
 # Usage:
 #   ./memctl.sh doctor
@@ -46,6 +68,9 @@
 #   ./memctl.sh render [<profile>]   (rendered mode) re-render .env; default = the profile in use
 #   ./memctl.sh up                   (rendered mode) verify images, then compose up -d
 #   ./memctl.sh drift                (rendered mode) env + image drift check on the target
+#   ./memctl.sh proef-clone          clone PROD_VMID to PROEF_VMID: isolated, own address, stack healthy
+#   ./memctl.sh proef-opruimen       stop and destroy the clone, drop the snapshot and the backup exclude
+#   --productie (anywhere on the line): allow a stack-changing command on a PRODUCTION=1 target
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,6 +92,13 @@ RENDER_COMPOSE="${RENDER_COMPOSE:-docker-compose.yml}"
 SECRETS_FILE="${SECRETS_FILE:-/etc/ai-memory/secrets.env}"
 IMAGES_LOCK="${IMAGES_LOCK-images.lock}"
 case "$ENV_MODE" in legacy|rendered) ;; *) echo "✗ ENV_MODE must be legacy or rendered (got '$ENV_MODE')"; exit 1;; esac
+
+# --productie (alias --production) may stand anywhere on the line; strip it before dispatch.
+FORCE_PRODUCTION=""
+_args=()
+for _a in "$@"; do case "$_a" in --productie|--production) FORCE_PRODUCTION=1 ;; *) _args+=("$_a") ;; esac; done
+set -- ${_args[@]+"${_args[@]}"}
+unset _a _args
 
 # ── execution: run a shell snippet on the target (remote over SSH, or locally) ───────────────
 # MEMORY_SSH_OPTS: extra ssh/scp options (e.g. a specific -i key, or bypassing an ssh agent).
@@ -212,6 +244,9 @@ cmd_render() {
   [ "$ENV_MODE" = rendered ] || { echo "✗ render needs ENV_MODE=rendered"; return 1; }
   local profile="${1:-}"; [ -n "$profile" ] || profile="$(active_profile)"
   [ -n "$profile" ] || { echo "✗ no profile given and none in use"; return 1; }
+  if is_production && [ "$profile" != "$(active_profile)" ]; then
+    refuse_on_production render "it renders another profile than the one running; the next up would switch production"
+  fi
   require_same_head
   render_on_target "$profile"
 }
@@ -219,6 +254,9 @@ cmd_render() {
 cmd_up() {
   [ "$ENV_MODE" = rendered ] || { echo "✗ up needs ENV_MODE=rendered (legacy: use switch)"; return 1; }
   require_same_head
+  if is_production && ! stack_unchanged "$(active_profile)"; then
+    refuse_on_production up "compose would recreate containers: the render, env or images differ from what runs (see ./memctl.sh drift)"
+  fi
   up_on_target
 }
 
@@ -231,6 +269,33 @@ cmd_drift() {
   fi
   [ "$rc2" -gt "$rc" ] && rc=$rc2
   return "$rc"
+}
+
+# ── production guard: trials belong on a clone (proef-clone), not on the live stack ──────────
+# A target with PRODUCTION=1 refuses every command that changes the running stack or wipes its
+# data, unless --productie is given. Read-only commands never come here.
+is_production() { [ "${PRODUCTION:-0}" = 1 ]; }
+refuse_on_production() {  # refuse_on_production <command> <reason>
+  is_production || return 0
+  if [ -n "$FORCE_PRODUCTION" ]; then
+    echo "! target '${MEMCTL_TARGET:-}' is PRODUCTION — '$1' goes ahead because of --productie"
+    return 0
+  fi
+  echo "✗ refused: '$1' on target '${MEMCTL_TARGET:-}', marked PRODUCTION=1 — $2."
+  echo "  Trials run on a clone of production:"
+  echo "    ./memctl.sh proef-clone                                      (isolated copy, own address)"
+  echo "    MEMCTL_TARGET=${PROEF_TARGET:-<trial-target>} ./memctl.sh $1 …"
+  echo "    ./memctl.sh proef-opruimen                                   (when done)"
+  echo "  A deliberate change to production: repeat with --productie."
+  exit 3
+}
+# 0 when `compose up -d` would recreate nothing: <profile> is the one in use and env, render and
+# images match what runs (cmd_drift clean). Anything else — also "cannot check" — is a change.
+stack_unchanged() {
+  local ap; ap="$(active_profile)"
+  [ -n "$ap" ] && [ "$ap" = "$1" ] || return 1
+  [ "$ENV_MODE" = rendered ] || return 0
+  cmd_drift >/dev/null 2>&1
 }
 
 # ── deploy the profile to the target and (re)create the graphiti-mcp container ───────────────
@@ -261,6 +326,7 @@ cmd_switch() {
   [ -n "$profile" ] || { echo "✗ usage: memctl switch [--force] <profile>"; list_profiles; return 1; }
   local pf="$PROFILES_DIR/$profile.env"
   [ -f "$pf" ] || { echo "✗ unknown profile '$profile'"; list_profiles; return 1; }
+  refuse_on_production switch "a switch recreates graphiti-mcp (open MCP sessions drop) and moves the extraction of every session to profile '$profile'"
   local env; env="$(mcp_env)" || true
   # Vector compatibility is determined by embedder MODEL + DIMENSIONS. A change there invalidates
   # every stored vector → must go through reindex, not a hot switch. (Provider alone isn't compared:
@@ -299,6 +365,7 @@ cmd_reindex() {
   echo "  namespaces      : $groups"
   echo "  steps: backup → wipe graphs → switch env+restart → reset ledgers → backfill+index → verify"
   if [ -n "$dry" ]; then echo "  (dry-run) no changes made."; return 0; fi
+  refuse_on_production reindex "it wipes and re-embeds production namespaces"
   if [ -z "$yes" ]; then
     printf "  This WIPES and re-embeds the namespaces above. Type the word 'reindex' to proceed: "
     local ans; read -r ans; [ "$ans" = reindex ] || { echo "  aborted."; return 1; }
@@ -413,6 +480,7 @@ cmd_wipe() {
   esac; done
   groups_or_die
   local targets="${groups:-$MEMORY_GROUPS}"
+  refuse_on_production wipe "it deletes graphs and queue state of namespaces: $targets"
   echo "▸ wipe — namespaces: $targets"
   if [ -z "$groups" ]; then
     echo "  FULL wipe: graphs + processed-sets + whole queue/dead streams + writer-lock"
@@ -520,6 +588,219 @@ print(f"✓ route {want} ({url}, {state}). Claude Code: /mcp reconnect of een ni
 PY
 }
 
+# ── trial clone: an isolated copy of production on its own Proxmox CT ────────────────────────
+# proef-clone: temporary snapshot of PROD_VMID → full clone to PROEF_VMID (a running CT can only be
+# cloned from a snapshot, and only a template gives a linked clone; a full clone also leaves no
+# dependency on the snapshot, so it is removed right away) → own address, new MAC, link down,
+# onboot 0 → offline: wipe/empty/disable what would reach the outside (tailnet state, monitoring
+# pushes, timers) → start with the link down → drop the inherited durable queue (production's pending
+# work must not be extracted a second time) → link up → wait until every service is healthy.
+# The production CT itself is only snapshotted; nothing in it changes.
+PROEF_MARK="memctl proef-clone"
+pve() {
+  # shellcheck disable=SC2086 — the ssh options are intentionally word-split into flags
+  ssh ${PROXMOX_SSH_OPTS:-${MEMORY_SSH_OPTS:-}} -o ConnectTimeout=15 -o LogLevel=ERROR -o BatchMode=yes "$PROXMOX_HOST" "$@"
+}
+proef_conf() {
+  local k miss=""
+  for k in PROXMOX_HOST PROD_VMID PROEF_VMID PROEF_IP PROEF_HOSTNAME; do [ -n "${!k:-}" ] || miss="$miss $k"; done
+  [ -z "$miss" ] || { echo "✗ not set for target '${MEMCTL_TARGET:-}':$miss (memctl.d/<target>.conf)"; return 1; }
+  if is_production; then echo "✗ target '${MEMCTL_TARGET:-}' is PRODUCTION=1; proef-* run on the trial target"; return 1; fi
+  case "$PROD_VMID$PROEF_VMID" in *[!0-9]*) echo "✗ PROD_VMID and PROEF_VMID must be numeric"; return 1 ;; esac
+  [ "$PROD_VMID" != "$PROEF_VMID" ] || { echo "✗ PROEF_VMID equals PROD_VMID"; return 1; }
+  case "$PROEF_IP" in */*) ;; *) echo "✗ PROEF_IP needs a prefix length (CIDR), e.g. 10.0.0.91/24"; return 1 ;; esac
+  PROEF_SNAPSHOT="${PROEF_SNAPSHOT:-memctl-proef}"; PROEF_TAGS="${PROEF_TAGS:-proef}"
+}
+# net0 of production → net0 of the clone: own ip (+gw), no hwaddr (Proxmox draws a new MAC), no link_down.
+proef_net0() {
+  local out="" part gw="${PROEF_GW:-}" IFS=,
+  for part in $1; do
+    case "$part" in
+      hwaddr=*|ip=*|link_down=*) ;;
+      gw=*) [ -n "$gw" ] || gw="${part#gw=}" ;;
+      *) out="$out${out:+,}$part" ;;
+    esac
+  done
+  echo "$out,ip=$PROEF_IP${gw:+,gw=$gw}"
+}
+proef_hwaddr() { pve "pct config $1" | sed -n 's/^net0: .*hwaddr=\([^,]*\).*/\1/p'; }
+proef_has_snapshot() { pve "pct listsnapshot $PROD_VMID" | awk -v s="$PROEF_SNAPSHOT" '$2 == s {f = 1} END {exit !f}'; }
+# check | add | remove PROEF_VMID in `exclude` of every vzdump job that backs up all guests.
+proef_backup_exclude() {
+  [ "${PROEF_BACKUP_EXCLUDE:-1}" = 1 ] || return 0
+  pve "python3 - $1 $PROEF_VMID" <<'PY'
+import json, subprocess, sys
+op, vmid = sys.argv[1], sys.argv[2]
+jobs = json.loads(subprocess.check_output(["pvesh", "get", "/cluster/backup", "--output-format", "json"]))
+rc = 0
+for j in jobs:
+    if j.get("type", "vzdump") != "vzdump" or not j.get("all"):
+        continue
+    ex = [x for x in str(j.get("exclude") or "").split(",") if x]
+    if op == "check":
+        if vmid in ex:
+            print(f"✗ {vmid} is already in exclude of backup job {j['id'][:8]} ({','.join(ex)}); run proef-opruimen first")
+            rc = 1
+        continue
+    new = ex + [vmid] if op == "add" and vmid not in ex else [x for x in ex if x != vmid]
+    if new == ex:
+        continue
+    cmd = ["pvesh", "set", f"/cluster/backup/{j['id']}"]
+    cmd += ["--exclude", ",".join(new)] if new else ["--delete", "exclude"]
+    subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+    print(f"    backup job {j['id'][:8]}: exclude {','.join(ex) or '-'} → {','.join(new) or '-'}")
+sys.exit(rc)
+PY
+}
+proef_hook() {
+  [ -n "${PROEF_HOOK:-}" ] || return 0
+  PROXMOX_HOST="$PROXMOX_HOST" PROXMOX_SSH_OPTS="${PROXMOX_SSH_OPTS:-${MEMORY_SSH_OPTS:-}}" \
+    "$SCRIPT_DIR/$PROEF_HOOK" "$1" "$PROEF_VMID"
+}
+
+cmd_proef_clone() {
+  proef_conf || return 1
+  local t0 v="$PROEF_VMID" p="$PROD_VMID" s="$PROEF_SNAPSHOT" ip="${PROEF_IP%/*}" src_net0 net0 mac_p mac_v
+  t0=$(date +%s)
+  echo "▸ proef-clone — CT $p → CT $v ($PROEF_HOSTNAME, $PROEF_IP) on $PROXMOX_HOST"
+  if pve "pct status $v" >/dev/null 2>&1; then echo "✗ CT $v already exists — first: ./memctl.sh proef-opruimen"; return 1; fi
+  if pve "ping -c1 -W1 $ip" >/dev/null 2>&1; then echo "✗ $ip answers ping — the address is in use"; return 1; fi
+  proef_backup_exclude check || return 1
+  proef_hook check || return 1
+  src_net0="$(pve "pct config $p" | sed -n 's/^net0: //p')"
+  [ -n "$src_net0" ] || { echo "✗ cannot read net0 of CT $p"; return 1; }
+  net0="$(proef_net0 "$src_net0")"
+
+  echo "  [1/7] snapshot $p@$s, full clone → $v, snapshot removed"
+  if proef_has_snapshot; then pve "pct delsnapshot $p $s" || return 1; fi
+  pve "pct snapshot $p $s --description 'temporary, for $PROEF_MARK'" || return 1
+  # no ':' in the text: Proxmox stores the description percent-encoded
+  local desc="TRIAL clone of CT $p, made by $PROEF_MARK on $(date '+%F %Hh%M'). Not production - tailnet state wiped, timers off, monitoring pushes emptied, excluded from backup. Remove with memctl proef-opruimen"
+  if ! pve "pct clone $p $v --snapname $s --full 1 --hostname $PROEF_HOSTNAME ${PROEF_STORAGE:+--storage $PROEF_STORAGE} --description '$desc'" >/dev/null; then
+    pve "pct delsnapshot $p $s" || true
+    echo "✗ pct clone failed"; return 1
+  fi
+  pve "pct delsnapshot $p $s" || echo "  ! snapshot $p@$s not removed — proef-opruimen retries"
+  echo "    clone done after $(( $(date +%s) - t0 )) s"
+
+  echo "  [2/7] config: own address, new MAC, link down, onboot 0, tags"
+  pve "pct set $v --net0 '$net0,link_down=1' --onboot 0 --tags '$PROEF_TAGS;$ip'" || return 1
+  mac_p="$(proef_hwaddr "$p")"; mac_v="$(proef_hwaddr "$v")"
+  if [ -z "$mac_v" ] || [ "$mac_v" = "$mac_p" ]; then echo "✗ MAC of CT $v ('$mac_v') is not new — stopping, CT $v stays down"; return 1; fi
+  net0="$net0,hwaddr=$mac_v"   # keep this MAC when the link comes up
+  echo "    net0: $net0 (production MAC $mac_p)"
+
+  echo "  [3/7] backup: keep CT $v out of it"
+  proef_backup_exclude add || return 1
+  proef_hook added || return 1
+
+  echo "  [4/7] offline (pct mount): wipe, empty, disable"
+  local q; q="$(printf '%q ' "$v" "${PROEF_WIPE_DIRS:-}" "${PROEF_EMPTY_FILES:-}" "${PROEF_DISABLE_UNITS:-}")"
+  pve "bash -s -- $q" <<'SH' || return 1
+set -eu
+v=$1
+# split the lists WITHOUT globbing here (a pattern must only expand inside the clone's rootfs)
+read -ra wipe <<<"$2"; read -ra empty <<<"$3"; read -ra units <<<"$4"
+pct mount "$v" >/dev/null
+trap 'pct unmount "$v" >/dev/null 2>&1 || true' EXIT
+R=/var/lib/lxc/$v/rootfs
+[ -d "$R/etc" ] || { echo "✗ rootfs of $v is not mounted at $R"; exit 1; }
+inside() { case "$(realpath -m "$1")" in "$R"/*) return 0 ;; *) echo "    ! skipped ${1#"$R"}: resolves outside the clone"; return 1 ;; esac; }
+shopt -s nullglob
+for d in ${wipe[@]+"${wipe[@]}"}; do
+  [ -d "$R$d" ] && inside "$R$d" || continue
+  find "$R$d" -mindepth 1 -delete; echo "    emptied $d"
+done
+for g in ${empty[@]+"${empty[@]}"}; do
+  for f in $R$g; do
+    [ -f "$f" ] && [ ! -L "$f" ] && inside "$f" || continue
+    : > "$f"; echo "    emptied ${f#"$R"}"
+  done
+done
+for g in ${units[@]+"${units[@]}"}; do
+  for l in "$R"/etc/systemd/system/*.wants/$g; do
+    [ -L "$l" ] && inside "$(dirname "$l")" || continue
+    rm -f "$l"; echo "    disabled ${l#"$R"/etc/systemd/system/}"
+  done
+done
+SH
+
+  echo "  [5/7] start with the link down; units off, check"
+  pve "pct start $v" || return 1
+  pve "timeout 180 pct exec $v -- systemctl is-system-running --wait" >/dev/null 2>&1 || true
+  pve "pct exec $v -- bash -s -- $(printf '%q' "${PROEF_DISABLE_UNITS:-}")" <<'SH' || return 1
+set -u
+read -ra units <<<"$1"
+for g in ${units[@]+"${units[@]}"}; do
+  for u in $(systemctl list-unit-files --no-legend "$g" | awk '{print $1}'); do
+    systemctl disable --now "$u" >/dev/null 2>&1 || true
+    systemctl mask "$u" >/dev/null 2>&1 || true   # refused for unit files in /etc: disabled is enough
+    echo "    $u: $(systemctl is-enabled "$u" 2>/dev/null), $(systemctl is-active "$u" 2>/dev/null)"
+  done
+done
+SH
+
+  echo "  [6/7] drop the durable queue inherited from production"
+  pve "pct exec $v -- bash -s -- $(printf '%q ' "$MEMORY_DIR" "$COMPOSE" "$DOCKER" "$FALKOR_SVC" "$MCP_COMPOSE_SVC")" <<'SH' || return 1
+set -eu
+dir=$1; compose=$2; docker=$3; falkor=$4; mcp=$5
+cd "$dir"
+for _ in $(seq 1 60); do
+  [ "$($docker inspect -f '{{.State.Health.Status}}' "$falkor" 2>/dev/null)" = healthy ] && break; sleep 3
+done
+$compose stop "$mcp" >/dev/null 2>&1
+set -a; . ./.env; set +a
+r() { $docker exec "$falkor" redis-cli -a "$FALKORDB_PASSWORD" --no-auth-warning "$@"; }
+echo "    queue held $(r XLEN aimem:queue) entries; emptied (consumer group recreated, writer-lock freed)"
+r DEL aimem:queue aimem:writer-lock >/dev/null
+r XGROUP CREATE aimem:queue workers 0 MKSTREAM >/dev/null
+$compose start "$mcp" >/dev/null 2>&1
+SH
+
+  echo "  [7/7] link up, wait until every service is healthy"
+  pve "pct set $v --net0 '$net0'" || return 1
+  local i=0 ps n_svc n_ok
+  until onhost true 2>/dev/null; do
+    i=$((i + 5)); [ "$i" -le 60 ] || { echo "✗ ${MEMORY_HOST:-the clone} not reachable over ssh"; return 1; }; sleep 5
+  done
+  i=0
+  while :; do
+    n_svc="$(onhost "cd '$MEMORY_DIR' && $COMPOSE config --services | wc -l" | tr -d ' ')"
+    ps="$(onhost "cd '$MEMORY_DIR' && $COMPOSE ps --format '{{.Service}} {{.Health}}'")"
+    n_ok="$(grep -c ' healthy$' <<<"$ps" || true)"
+    [ "$n_ok" = "$n_svc" ] && break
+    i=$((i + 10)); [ "$i" -le 420 ] || { echo "✗ not all healthy after ${i}s:"; echo "$ps" | sed 's/^/    /'; return 1; }
+    sleep 10
+  done
+  echo "$ps" | sed 's/^/    /'
+  if [ -n "${PROEF_GIT_REMOTE:-}" ] && [ -n "$MEMORY_HOST" ]; then
+    git -C "$SCRIPT_DIR" remote get-url "$PROEF_GIT_REMOTE" >/dev/null 2>&1 \
+      || { git -C "$SCRIPT_DIR" remote add "$PROEF_GIT_REMOTE" "$MEMORY_HOST:$MEMORY_DIR" && echo "    git remote '$PROEF_GIT_REMOTE' → $MEMORY_HOST:$MEMORY_DIR"; }
+  fi
+  echo "✓ CT $v ready in $(( $(date +%s) - t0 )) s. Next: MEMCTL_TARGET=${MEMCTL_TARGET:-<trial>} ./memctl.sh doctor | switch <profile>"
+}
+
+cmd_proef_opruimen() {
+  proef_conf || return 1
+  local t0 v="$PROEF_VMID" p="$PROD_VMID" s="$PROEF_SNAPSHOT"
+  t0=$(date +%s)
+  echo "▸ proef-opruimen — CT $v on $PROXMOX_HOST"
+  if pve "pct status $v" >/dev/null 2>&1; then
+    local conf; conf="$(pve "pct config $v")"
+    if ! grep -q "$PROEF_MARK" <<<"$conf"; then
+      echo "✗ CT $v was not made by proef-clone (no '$PROEF_MARK' in its description) — not touching it"; return 1
+    fi
+    pve "pct status $v | grep -q running && pct stop $v; pct destroy $v" >/dev/null || return 1
+    echo "  ✓ CT $v stopped and destroyed"
+  else
+    echo "  · CT $v does not exist"
+  fi
+  if proef_has_snapshot; then pve "pct delsnapshot $p $s" && echo "  ✓ snapshot $p@$s removed"; else echo "  · no snapshot $p@$s"; fi
+  proef_backup_exclude remove || return 1
+  proef_hook removed || return 1
+  echo "✓ cleaned up in $(( $(date +%s) - t0 )) s"
+}
+
 case "${1:-}" in
   doctor)      cmd_doctor ;;
   status)      cmd_status ;;
@@ -535,5 +816,11 @@ case "${1:-}" in
   up)          cmd_up ;;
   drift)       cmd_drift ;;
   route)       shift; cmd_route "$@" ;;
-  *) echo "memctl.sh — render [<profile>] | up | drift (rendered mode) | route [status|<name>] | doctor | status | switch <profile> | reindex --to <profile> [...] | ingest <chunks.jsonl> [...] | dead-letter --list|--replay|--purge [...] | dedup --groups a,b [--apply] | split-processed --groups a,b [...] | wipe [--groups a,b] [--yes]"; list_profiles ;;
+  proef-clone|proef-opruimen)
+    # A target that names a PROEF_TARGET (production) hands over: the clone settings live there.
+    if [ -n "${PROEF_TARGET:-}" ] && [ "$PROEF_TARGET" != "${MEMCTL_TARGET:-}" ]; then
+      MEMCTL_TARGET="$PROEF_TARGET" exec bash "$SCRIPT_DIR/memctl.sh" "$1"
+    fi
+    if [ "$1" = proef-clone ]; then cmd_proef_clone; else cmd_proef_opruimen; fi ;;
+  *) echo "memctl.sh — render [<profile>] | up | drift (rendered mode) | route [status|<name>] | doctor | status | switch <profile> | reindex --to <profile> [...] | ingest <chunks.jsonl> [...] | dead-letter --list|--replay|--purge [...] | dedup --groups a,b [--apply] | split-processed --groups a,b [...] | wipe [--groups a,b] [--yes] | proef-clone | proef-opruimen   (--productie: allow a stack change on a PRODUCTION target)"; list_profiles ;;
 esac

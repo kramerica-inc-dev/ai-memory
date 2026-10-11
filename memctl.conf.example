@@ -16,3 +16,18 @@ SANITIZER_URL=http://your-sanitizer:8080
 # FALKOR_SVC=ai-memory-falkordb-1
 # MCP_SVC=ai-memory-graphiti-mcp-1
 # MCP_COMPOSE_SVC=graphiti-mcp
+#
+# Production guard: on a target that serves live sessions, refuse switch/reindex/wipe, a render of
+# another profile and an `up` that would recreate containers — unless --productie is given.
+# PRODUCTION=1
+# PROEF_TARGET=trial            # the trial target named in the refusal (memctl.d/trial.conf)
+#
+# Trial clone (in the trial target's conf, e.g. memctl.d/trial.conf; Proxmox LXC over ssh):
+# PROXMOX_HOST=root@10.0.0.2
+# PROD_VMID=100
+# PROEF_VMID=101
+# PROEF_IP=10.0.0.101/24
+# PROEF_HOSTNAME=ai-memory-trial
+# PROEF_WIPE_DIRS="/var/lib/tailscale"
+# PROEF_EMPTY_FILES="/etc/ai-memory/kuma/*.url"
+# PROEF_DISABLE_UNITS="ai-memory-*.timer tailscaled.service"
