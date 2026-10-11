@@ -26,6 +26,11 @@
 #   SECRETS_FILE   secrets fragment on the target (rendered mode; default /etc/ai-memory/secrets.env)
 #   IMAGES_LOCK    image pin file checked by verify_images.py before every up (rendered mode;
 #                  default images.lock; empty = no check)
+#   MCP_ROUTES     client routes for `route`, as "name=url" pairs separated by spaces, e.g.
+#                  "tailnet=http://host.ts.net:8000/mcp lan=http://10.0.0.5:8000/mcp". The first is the default.
+#   CLIENT_MCP_NAME  MCP server name in the client configs (default: memory).
+#   CLIENT_CONFIGS   client config files `route` rewrites, separated by ':' (default: ~/.claude.json and
+#                    the Claude Desktop config). Only the URL of CLIENT_MCP_NAME changes; a backup is kept.
 #
 # Usage:
 #   ./memctl.sh doctor
@@ -441,6 +446,80 @@ cmd_wipe() {
   echo "✓ wipe complete. Verify with migrate/reconcile.py (wiped groups empty, backlog/dead consistent)."
 }
 
+# ── route: point the MCP clients on this machine at another route to the same server ─────────────
+# Same server, same tool names; only the URL of CLIENT_MCP_NAME in the client configs changes.
+cmd_route() {
+  local want="${1:-status}"
+  [ -n "${MCP_ROUTES:-}" ] || { echo "✗ MCP_ROUTES not set (\"name=url name=url\")"; return 1; }
+  local cfgs="${CLIENT_CONFIGS:-$HOME/.claude.json:$HOME/Library/Application Support/Claude/claude_desktop_config.json}"
+  MCP_ROUTES="$MCP_ROUTES" CLIENT_MCP_NAME="${CLIENT_MCP_NAME:-memory}" CLIENT_CONFIGS="$cfgs" \
+  python3 - "$want" <<'PY'
+import json, os, sys, shutil, time, urllib.request, urllib.error
+want = sys.argv[1]
+routes = dict(r.split("=", 1) for r in os.environ["MCP_ROUTES"].split())
+name = os.environ["CLIENT_MCP_NAME"]
+files = [f for f in os.environ["CLIENT_CONFIGS"].split(":") if f]
+known = set(routes.values())
+label = {u: n for n, u in routes.items()}
+
+def probe(url):
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=4)
+        return "bereikbaar"
+    except urllib.error.HTTPError as e:
+        return "bereikbaar (%d)" % e.code if e.code in (401, 405, 406) else "HTTP %d" % e.code
+    except Exception as e:
+        return "onbereikbaar (%s)" % type(e).__name__
+
+def servers(d):
+    out = []
+    if isinstance(d.get("mcpServers"), dict) and name in d["mcpServers"]:
+        out.append(d["mcpServers"][name])
+    for proj in (d.get("projects") or {}).values():
+        if isinstance(proj, dict) and isinstance(proj.get("mcpServers"), dict) and name in proj["mcpServers"]:
+            out.append(proj["mcpServers"][name])
+    return out
+
+def urls_in(srv):
+    found = []
+    if srv.get("url") in known: found.append(srv["url"])
+    found += [a for a in srv.get("args", []) if a in known]
+    return found
+
+def retarget(srv, url):
+    n = 0
+    if srv.get("url") in known and srv["url"] != url: srv["url"] = url; n += 1
+    if isinstance(srv.get("args"), list):
+        for i, a in enumerate(srv["args"]):
+            if a in known and a != url: srv["args"][i] = url; n += 1
+    return n
+
+if want == "status":
+    for n_, u in routes.items(): print(f"  route {n_:8} {u}  — {probe(u)}")
+    for f in files:
+        if not os.path.exists(f): print(f"  · {f}: ontbreekt"); continue
+        cur = sorted({u for s in servers(json.load(open(f))) for u in urls_in(s)})
+        print(f"  · {f}: " + (", ".join(label[u] for u in cur) if cur else f"geen bekende route voor '{name}'"))
+    sys.exit(0)
+
+if want not in routes:
+    print(f"✗ onbekende route '{want}' (bekend: {', '.join(routes)})"); sys.exit(1)
+url = routes[want]
+state = probe(url)
+if not state.startswith("bereikbaar"):
+    print(f"✗ route {want} is {state} — niets gewijzigd"); sys.exit(1)
+stamp = time.strftime("%Y%m%d-%H%M%S")
+for f in files:
+    if not os.path.exists(f): print(f"  · {f}: ontbreekt, overgeslagen"); continue
+    d = json.load(open(f)); n = sum(retarget(s, url) for s in servers(d))
+    if not n: print(f"  · {f}: staat al op {want}"); continue
+    shutil.copy2(f, f"{f}.bak-route-{stamp}")
+    tmp = f + ".tmp-route"; json.dump(d, open(tmp, "w"), indent=2); os.replace(tmp, f)
+    print(f"  ✓ {f}: {n} verwijzing(en) → {want}")
+print(f"✓ route {want} ({url}, {state}). Claude Code: /mcp reconnect of een nieuwe sessie; Claude Desktop: herstarten.")
+PY
+}
+
 case "${1:-}" in
   doctor)      cmd_doctor ;;
   status)      cmd_status ;;
@@ -455,5 +534,6 @@ case "${1:-}" in
   render)      shift; cmd_render "$@" ;;
   up)          cmd_up ;;
   drift)       cmd_drift ;;
-  *) echo "memctl.sh — render [<profile>] | up | drift (rendered mode) | doctor | status | switch <profile> | reindex --to <profile> [...] | ingest <chunks.jsonl> [...] | dead-letter --list|--replay|--purge [...] | dedup --groups a,b [--apply] | split-processed --groups a,b [...] | wipe [--groups a,b] [--yes]"; list_profiles ;;
+  route)       shift; cmd_route "$@" ;;
+  *) echo "memctl.sh — render [<profile>] | up | drift (rendered mode) | route [status|<name>] | doctor | status | switch <profile> | reindex --to <profile> [...] | ingest <chunks.jsonl> [...] | dead-letter --list|--replay|--purge [...] | dedup --groups a,b [--apply] | split-processed --groups a,b [...] | wipe [--groups a,b] [--yes]"; list_profiles ;;
 esac
