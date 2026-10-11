@@ -21,7 +21,8 @@ echo "== backup $(date '+%Y-%m-%d %H:%M:%S') =="
 
 # Do NOT source .env: values like bcrypt hashes contain `$2a$...`, which shell
 # expansion mangles (and `set -u` turns into a hard error). Grep the one key we need.
-FALKORDB_PASSWORD=$(grep -E '^FALKORDB_PASSWORD=' "$DIR/.env" | tail -1 | cut -d= -f2-)
+# A rendered .env (render_env.py) may single-quote values; strip one pair of quotes.
+FALKORDB_PASSWORD=$(grep -E '^FALKORDB_PASSWORD=' "$DIR/.env" | tail -1 | cut -d= -f2- | sed -e "s/^'\(.*\)'\$/\1/" -e 's/^"\(.*\)"$/\1/')
 
 # Skip while a bulk_ingest run holds the writer lock: forcing a BGSAVE then collides with
 # peak copy-on-write on a growing graph. AOF everysec + savepoints still protect the data;

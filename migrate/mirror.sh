@@ -23,9 +23,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# memctl.conf (next to the repo root) provides deployment defaults; explicit env wins.
+# memctl.conf [+ memctl.d/<MEMCTL_TARGET>.conf] (repo root) provides deployment defaults.
 # shellcheck disable=SC1091
-[ -f "$SCRIPT_DIR/../memctl.conf" ] && . "$SCRIPT_DIR/../memctl.conf"
+. "$SCRIPT_DIR/../memctl-conf.sh"
+load_memctl_conf "$SCRIPT_DIR/.."
 
 SRC="${SRC:-${PROJECTS_DIR:-$HOME/Projects}/}"                  # trailing slash = contents, not the dir
 DEST_HOST="${DEST_HOST:-${MEMORY_HOST:-user@your-memory-host}}" # SSH target

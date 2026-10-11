@@ -32,18 +32,8 @@ class MappingConfigError(RuntimeError):
     """The mapping config is missing or malformed — ingest is blocked."""
 
 
-def apply_conf(path: str | os.PathLike | None = None) -> None:
-    """Load KEY=VALUE pairs from memctl.conf into os.environ as *defaults*.
-
-    memctl.sh and backup.sh source memctl.conf; the Python ingest tools call this so a
-    bare `python3 migrate/<tool>.py` honors the same deployment config (MEMORY_HOST,
-    MCP_URL, SANITIZER_URL, ARTIFACTS_DIR, …) without re-exporting. Existing environment
-    variables always win, so explicit overrides keep working. Override the file location
-    with MEMCTL_CONF. Missing file = no-op (env/defaults apply, same as the shell tools).
-    """
-    cfg = Path(path or os.environ.get("MEMCTL_CONF") or DEFAULT_CONF)
-    if not cfg.exists():
-        return
+def _read_conf(cfg: Path) -> dict:
+    vals = {}
     for raw in cfg.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -52,9 +42,37 @@ def apply_conf(path: str | os.PathLike | None = None) -> None:
         key, val = key.strip(), val.strip()
         if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
             val = val[1:-1]
-        if key and key not in os.environ:
-            os.environ[key] = val
+        if key:
+            vals[key] = val
+    return vals
 
+
+def apply_conf(path: str | os.PathLike | None = None) -> None:
+    """Load KEY=VALUE pairs from memctl.conf into os.environ as *defaults*.
+
+    memctl.sh and backup.sh source memctl.conf; the Python ingest tools call this so a
+    bare `python3 migrate/<tool>.py` honors the same deployment config (MEMORY_HOST,
+    MCP_URL, SANITIZER_URL, ARTIFACTS_DIR, …) without re-exporting. Existing environment
+    variables always win, so explicit overrides keep working. Override the file location
+    with MEMCTL_CONF. Missing file = no-op (env/defaults apply, same as the shell tools).
+
+    Two layers, as in memctl-conf.sh: when MEMCTL_TARGET is set (environment first, else
+    the base file), memctl.d/<target>.conf is applied on top of the base file — its keys
+    win over the base file, the environment still wins over both.
+    """
+    cfg = Path(path or os.environ.get("MEMCTL_CONF") or DEFAULT_CONF)
+    base = _read_conf(cfg) if cfg.exists() else {}
+    target = os.environ.get("MEMCTL_TARGET") or base.get("MEMCTL_TARGET", "")
+    merged = dict(base)
+    if target:
+        overlay = REPO_ROOT / "memctl.d" / f"{target}.conf"
+        if not overlay.exists():
+            raise MappingConfigError(f"MEMCTL_TARGET={target} but {overlay} does not exist")
+        merged.update(_read_conf(overlay))
+        merged["MEMCTL_TARGET"] = target
+    for key, val in merged.items():
+        if key not in os.environ:
+            os.environ[key] = val
 
 class Mapping:
     def __init__(self, default_group: str, groups: list[str], group_map: dict[str, str]):

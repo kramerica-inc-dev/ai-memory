@@ -1,5 +1,6 @@
 # ── Secrets & local runtime state — NEVER commit ──
 .env
+.env.stamp
 .env.active
 .env.*.local
 *.pem
@@ -13,6 +14,7 @@ id_ed25519*
 # ── Content layer (your namespaces/routing) & runtime markers ──
 # The tool is form-only; your content-specific config stays local.
 memctl.conf
+memctl.d/
 .active-profile
 config/mapping.yaml
 

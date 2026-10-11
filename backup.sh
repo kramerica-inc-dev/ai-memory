@@ -5,7 +5,7 @@
 #
 #     ./backup.sh
 #
-# Config (env, or via memctl.conf which is sourced if present next to this script):
+# Config (env, or via memctl.conf [+ memctl.d/<MEMCTL_TARGET>.conf], see memctl-conf.sh):
 #   MEMORY_HOST   SSH target "user@host"; empty = local docker.
 #   MEMORY_DIR    Dir holding docker-compose.yml + .env + data/ (default: /opt/ai-memory).
 #   DOCKER        Docker binary on the target (default: docker).
@@ -17,7 +17,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
-[ -f "$SCRIPT_DIR/memctl.conf" ] && . "$SCRIPT_DIR/memctl.conf"
+. "$SCRIPT_DIR/memctl-conf.sh"
+load_memctl_conf "$SCRIPT_DIR"   # memctl.conf + memctl.d/$MEMCTL_TARGET.conf
 
 MEMORY_HOST="${MEMORY_HOST:-}"
 MEMORY_DIR="${MEMORY_DIR:-/opt/ai-memory}"

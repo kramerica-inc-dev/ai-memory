@@ -52,6 +52,35 @@ and a `group_map` (source key -> group). Both ingest adapters read it:
 
 The scripts fail closed if this file is missing. Override the path with `MAPPING_CONFIG`.
 
+### Rendered mode: one profile, one `.env` (recommended for a dedicated host)
+
+The layout above (a hand-kept `.env` plus a profile concatenated into `.env.active`) gives a
+value several places to come from, and a bare `docker compose up -d` that reads the wrong file
+silently reverts the embedder. Rendered mode removes the layers:
+
+- the host directory is a **git checkout** (push into it, e.g. with
+  `git config receive.denyCurrentBranch updateInstead` on the host); data, `.env` and secrets
+  stay out of git;
+- secrets live in one file outside the checkout (default `/etc/ai-memory/secrets.env`, 0600),
+  written via stdin from your secret manager — never on a command line;
+- `render_env.py render --profile profiles/<p>.env --compose <compose file> --out .env <
+  secrets.env` writes the one `.env` atomically. It refuses a compose file that carries
+  `${VAR:-default}` defaults, a profile key that compose does not consume, a missing value, a
+  duplicate key, and a symlinked or self-referencing output. A profile value `secret:NAME`
+  takes the value of secret NAME. Put `COMPOSE_FILE`/`COMPOSE_PROJECT_NAME` in the profile so a
+  bare `docker compose …` picks the right file;
+- `verify_images.py --lock images.lock` checks every image's **config digest** before an up —
+  it survives `docker save`/`load` and both Docker image stores, unlike tags, repo digests or
+  image IDs;
+- `render_env.py check` (drift: `.env` vs its stamp, profile/compose vs the render, running
+  containers vs compose) and `verify_images.py --running <project>` belong in your daily report.
+
+In `memctl.conf` (or a target overlay `memctl.d/<target>.conf`, selected with `MEMCTL_TARGET`):
+`ENV_MODE=rendered`, `RENDER_COMPOSE`, `SECRETS_FILE`, `IMAGES_LOCK`. `memctl switch <p>` then
+renders and ups instead of writing `.env.active`; `memctl render`, `memctl up` and
+`memctl drift` cover the rest. memctl refuses to act when the host's checkout is at a different
+commit than yours.
+
 ## First deploy
 
 ```bash

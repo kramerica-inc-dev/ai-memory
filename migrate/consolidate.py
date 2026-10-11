@@ -31,10 +31,14 @@ Guards:
     its JSONL locally; a remote mode would silently split those halves — refused
     explicitly instead of half-working).
 
-Exit codes: 0 = nothing to report · 1 = output to review (insights enqueued and/or
-candidates found) · 2 = failure (unreachable DB, query error, LLM error, enqueue
-error) — visible, never silent: every write step is checked on exit status AND
-expected output.
+Exit codes: 0 = the run worked — with or without output to review · 2 = failure
+(unreachable DB, query error, LLM error, enqueue error) — visible, never silent: every
+write step is checked on exit status AND expected output. Review output (insights
+enqueued, contradictions, promotion candidates) does NOT change the exit code: it is
+reported on one fixed line, `REVIEW consolidate: N group(s) …`, that a wrapper or a log
+grep can pick up. Until 2026-10-11 review output exited 1, so a scheduler that alarms on
+any nonzero exit alarmed every week a run produced insights — the same "alarm that is
+always on" that made a real failure (2) invisible in the reconcile job.
 
 Config (env, or memctl.conf via mapping_config.apply_conf):
   MEMORY_DIR / DOCKER / FALKOR_SVC / MCP_SVC — same semantics as reconcile.py.
@@ -566,7 +570,9 @@ def main() -> int:
         print(f"→ consolidatie-output voor {review} groep(en) — beoordeel inzichten, "
               f"tegenstrijdigheden en promotie-kandidaten; onterecht → correctie-episode "
               f"of delete_episode")
-        return 1
+        print(f"REVIEW consolidate: {review} group(s) with output to review — "
+              f"not counted in the exit code")
+        return 0
     print("✓ niets te consolideren")
     return 0
 

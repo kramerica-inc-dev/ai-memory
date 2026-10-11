@@ -14,6 +14,18 @@
 #   MCP_SVC        graphiti-mcp container name (default: ai-memory-graphiti-mcp-1).
 #   MCP_COMPOSE_SVC  graphiti-mcp compose service name (default: graphiti-mcp).
 #   MCP_URL, SANITIZER_URL  passed through to the migrate/ scripts during reindex.
+#   MEMCTL_TARGET  picks memctl.d/<target>.conf on top of memctl.conf (see memctl-conf.sh), so
+#                  one checkout can drive two hosts during a migration: MEMCTL_TARGET=new ./memctl.sh …
+#   ENV_MODE       how the target gets its env:
+#                    legacy   (default) .env.active = cat .env profiles/<p>.env; compose --env-file.
+#                    rendered  .env is rendered by render_env.py from ONE profile plus the secrets
+#                              file on the target (SECRETS_FILE, fed on stdin); no .env.active.
+#                              Code arrives by `git push` into the target checkout, never by copy:
+#                              memctl refuses to act when the target's HEAD differs from the local one.
+#   RENDER_COMPOSE compose file the render validates against (rendered mode; default docker-compose.yml)
+#   SECRETS_FILE   secrets fragment on the target (rendered mode; default /etc/ai-memory/secrets.env)
+#   IMAGES_LOCK    image pin file checked by verify_images.py before every up (rendered mode;
+#                  default images.lock; empty = no check)
 #
 # Usage:
 #   ./memctl.sh doctor
@@ -26,11 +38,15 @@
 #   ./memctl.sh dedup --groups a,b [--apply] [--keep oldest|newest]
 #   ./memctl.sh split-processed --groups a,b [--dump f.jsonl] [--from-graph] [--apply] [--retire]
 #   ./memctl.sh wipe [--groups a,b] [--yes]
+#   ./memctl.sh render [<profile>]   (rendered mode) re-render .env; default = the profile in use
+#   ./memctl.sh up                   (rendered mode) verify images, then compose up -d
+#   ./memctl.sh drift                (rendered mode) env + image drift check on the target
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
-[ -f "$SCRIPT_DIR/memctl.conf" ] && . "$SCRIPT_DIR/memctl.conf"
+. "$SCRIPT_DIR/memctl-conf.sh"
+load_memctl_conf "$SCRIPT_DIR"
 
 MEMORY_HOST="${MEMORY_HOST:-}"
 MEMORY_DIR="${MEMORY_DIR:-$SCRIPT_DIR}"
@@ -41,6 +57,11 @@ MCP_SVC="${MCP_SVC:-ai-memory-graphiti-mcp-1}"
 MCP_COMPOSE_SVC="${MCP_COMPOSE_SVC:-graphiti-mcp}"
 MEMORY_GROUPS="${MEMORY_GROUPS:-}"
 PROFILES_DIR="$SCRIPT_DIR/profiles"
+ENV_MODE="${ENV_MODE:-legacy}"
+RENDER_COMPOSE="${RENDER_COMPOSE:-docker-compose.yml}"
+SECRETS_FILE="${SECRETS_FILE:-/etc/ai-memory/secrets.env}"
+IMAGES_LOCK="${IMAGES_LOCK-images.lock}"
+case "$ENV_MODE" in legacy|rendered) ;; *) echo "✗ ENV_MODE must be legacy or rendered (got '$ENV_MODE')"; exit 1;; esac
 
 # ── execution: run a shell snippet on the target (remote over SSH, or locally) ───────────────
 # MEMORY_SSH_OPTS: extra ssh/scp options (e.g. a specific -i key, or bypassing an ssh agent).
@@ -86,7 +107,13 @@ ship_tool() {
 }
 
 mcp_env() { onhost "$DOCKER exec $MCP_SVC printenv" 2>/dev/null; }
-active_profile() { onhost "cat '$MEMORY_DIR/.active-profile' 2>/dev/null" || true; }
+active_profile() {
+  if [ "$ENV_MODE" = rendered ]; then
+    onhost "cd '$MEMORY_DIR' && python3 -c 'import json,pathlib; print(pathlib.Path(json.load(open(\".env.stamp\"))[\"profile\"]).stem)' 2>/dev/null" || true
+  else
+    onhost "cat '$MEMORY_DIR/.active-profile' 2>/dev/null" || true
+  fi
+}
 profile_val() { grep -E "^$2=" "$1" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
 envval() { grep -E "^$1=" <<<"$2" | head -1 | cut -d= -f2- || true; }
 list_profiles() { echo "  available profiles:"; for f in "$PROFILES_DIR"/*.env; do echo "    - $(basename "$f" .env)"; done; }
@@ -132,6 +159,7 @@ cmd_doctor() {
   [ "$emb" = gemini ]    && { key_present GOOGLE_API_KEY    && echo "  ✓ GOOGLE_API_KEY present (gemini embedder)"  || { echo "  ✗ GOOGLE_API_KEY missing";    bad=1; }; }
   [ "$llm" = anthropic ] && { key_present ANTHROPIC_API_KEY && echo "  ✓ ANTHROPIC_API_KEY present"                || { echo "  ✗ ANTHROPIC_API_KEY missing"; bad=1; }; }
   [ "$llm" = gemini ]    && { key_present GOOGLE_API_KEY    && echo "  ✓ GOOGLE_API_KEY present (gemini llm)"      || { echo "  ✗ GOOGLE_API_KEY missing";    bad=1; }; }
+  if [ "$ENV_MODE" = rendered ]; then cmd_drift | sed 's/^/  /' || bad=1; fi
   [ -n "$bad" ] && { echo "  → doctor found problems"; return 1; }
   echo "  ✓ doctor OK"
 }
@@ -148,9 +176,68 @@ cmd_status() {
   done
 }
 
+# ── rendered mode: the target is a git checkout; code never travels by copy ──────────────────
+require_same_head() {
+  local here there
+  here="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null)" || { echo "✗ $SCRIPT_DIR is not a git checkout"; return 1; }
+  there="$(onhost "git -C '$MEMORY_DIR' rev-parse HEAD" 2>/dev/null)" || { echo "✗ $MEMORY_DIR on the target is not a git checkout"; return 1; }
+  if [ "$here" != "$there" ]; then
+    echo "✗ target runs commit ${there:0:12}, this checkout is at ${here:0:12} — push first (git push <target-remote> HEAD:main)"
+    return 1
+  fi
+}
+
+# Render .env on the target from ONE profile + the secrets file (stdin), then validate.
+render_on_target() {
+  local profile="$1"
+  onhost "cd '$MEMORY_DIR' && python3 render_env.py render --profile 'profiles/$profile.env' --compose '$RENDER_COMPOSE' --out .env < '$SECRETS_FILE' && $COMPOSE config --quiet"
+}
+
+up_on_target() {
+  local svc="${1:-}"
+  if [ -n "$IMAGES_LOCK" ]; then
+    onhost "cd '$MEMORY_DIR' && python3 verify_images.py --lock '$IMAGES_LOCK' --docker '$DOCKER'" \
+      || { echo "✗ images do not match $IMAGES_LOCK — not starting anything"; return 1; }
+  fi
+  # No --env-file: compose reads the one rendered .env (and COMPOSE_FILE from it) by itself.
+  onhost "cd '$MEMORY_DIR' && $COMPOSE up -d $svc"
+}
+
+cmd_render() {
+  [ "$ENV_MODE" = rendered ] || { echo "✗ render needs ENV_MODE=rendered"; return 1; }
+  local profile="${1:-}"; [ -n "$profile" ] || profile="$(active_profile)"
+  [ -n "$profile" ] || { echo "✗ no profile given and none in use"; return 1; }
+  require_same_head
+  render_on_target "$profile"
+}
+
+cmd_up() {
+  [ "$ENV_MODE" = rendered ] || { echo "✗ up needs ENV_MODE=rendered (legacy: use switch)"; return 1; }
+  require_same_head
+  up_on_target
+}
+
+cmd_drift() {
+  [ "$ENV_MODE" = rendered ] || { echo "✗ drift needs ENV_MODE=rendered"; return 1; }
+  local rc=0 rc2=0
+  onhost "cd '$MEMORY_DIR' && python3 render_env.py check --dir '$MEMORY_DIR' --docker '$DOCKER'" || rc=$?
+  if [ -n "$IMAGES_LOCK" ]; then
+    onhost "cd '$MEMORY_DIR' && python3 verify_images.py --lock '$IMAGES_LOCK' --docker '$DOCKER' --running \"\$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env)\"" || rc2=$?
+  fi
+  [ "$rc2" -gt "$rc" ] && rc=$rc2
+  return "$rc"
+}
+
 # ── deploy the profile to the target and (re)create the graphiti-mcp container ───────────────
 deploy_and_up() {
   local profile="$1"
+  if [ "$ENV_MODE" = rendered ]; then
+    # Rendered mode: same commit on both sides, render, verify images, up. `up -d` without a
+    # service: compose recreates exactly the services whose resolved config changed (a
+    # profile can touch infinity's models or caddy's upstream too, not only graphiti-mcp).
+    require_same_head && render_on_target "$profile" && up_on_target
+    return
+  fi
   if [ -n "$MEMORY_HOST" ]; then
     # config.yaml (env-driven provider:) + docker-compose.yml (the LLM_PROVIDER/EMBEDDER_PROVIDER
     # environment lines) + profiles/ must all be present on the target for the switch to land.
@@ -365,5 +452,8 @@ case "${1:-}" in
   dedup)       shift; cmd_dedup "$@" ;;
   split-processed) shift; cmd_splitprocessed "$@" ;;
   wipe)        shift; cmd_wipe "$@" ;;
-  *) echo "memctl.sh — doctor | status | switch <profile> | reindex --to <profile> [...] | ingest <chunks.jsonl> [...] | dead-letter --list|--replay|--purge [...] | dedup --groups a,b [--apply] | split-processed --groups a,b [...] | wipe [--groups a,b] [--yes]"; list_profiles ;;
+  render)      shift; cmd_render "$@" ;;
+  up)          cmd_up ;;
+  drift)       cmd_drift ;;
+  *) echo "memctl.sh — render [<profile>] | up | drift (rendered mode) | doctor | status | switch <profile> | reindex --to <profile> [...] | ingest <chunks.jsonl> [...] | dead-letter --list|--replay|--purge [...] | dedup --groups a,b [--apply] | split-processed --groups a,b [...] | wipe [--groups a,b] [--yes]"; list_profiles ;;
 esac
