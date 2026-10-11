@@ -20,7 +20,10 @@ graphiti-core 0.28.2 already accepts an explicit `driver` override on search()/s
 1. search_nodes / search_memory_facts: clone the driver per requested group and search
    that group's graph; merge the per-graph results on relevance (see below).
 2. Without group_ids: fan out over all graphs (list_graphs), so a missing filter means
-   "search everything" instead of silently searching the empty default_db.
+   "search everything" instead of silently searching the empty default_db. Graphs whose
+   name starts with "_" (the write canary `_canary`, test graphs such as `_canary_log`)
+   are left out of that fan-out (added 2026-10-11): they hold synthetic episodes, not
+   knowledge. An explicit group_ids=["_canary"] still searches them.
 3. Per-group failures degrade to partial results with a logged warning; only when
    every group fails does the tool return an error — never a silent empty response.
 
@@ -94,6 +97,10 @@ NEW_NODES = (
     "            search_targets = [\n"
     "                (graph_name, None)\n"
     "                for graph_name in await client.driver.client.list_graphs()\n"
+    "                # Graphs named _* (write canary, test graphs) are infrastructure,\n"
+    "                # not knowledge: left out of the fan-out, reachable by explicit\n"
+    "                # group_ids only.\n"
+    "                if not graph_name.startswith('_')\n"
     "            ]\n"
     "        per_graph_nodes = []\n"
     "        search_errors = []\n"
@@ -154,6 +161,10 @@ NEW_FACTS = (
     "            search_targets = [\n"
     "                (graph_name, None)\n"
     "                for graph_name in await client.driver.client.list_graphs()\n"
+    "                # Graphs named _* (write canary, test graphs) are infrastructure,\n"
+    "                # not knowledge: left out of the fan-out, reachable by explicit\n"
+    "                # group_ids only.\n"
+    "                if not graph_name.startswith('_')\n"
     "            ]\n"
     "        per_graph_edges = []\n"
     "        search_errors = []\n"

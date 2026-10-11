@@ -38,8 +38,13 @@ expected output.
 
 Config (env, or memctl.conf via mapping_config.apply_conf):
   MEMORY_DIR / DOCKER / FALKOR_SVC / MCP_SVC — same semantics as reconcile.py.
-  LLM creds/model from $MEMORY_DIR/.env (OPENAI_API_KEY, OPENAI_API_URL of
-  OPENAI_BASE_URL, MODEL_NAME) — read in-process, never printed, never on a
+  LLM routing is read the way the MCP server reads it (see _resolve_llm): the
+  `llm.provider` and `llm.model` expressions of the server's config.yaml,
+  expanded against the running mcp container's environment (fallback:
+  $MEMORY_DIR/.env.active, then .env). provider=anthropic → Messages API at
+  $ANTHROPIC_BASE_URL (SDK default https://api.anthropic.com); provider=openai →
+  chat/completions at $OPENAI_BASE_URL (or OPENAI_API_URL). Any other provider is
+  refused with exit 2. Keys are read in-process, never printed, never on a
   command line.
 
 Usage (op de NAS):
@@ -50,6 +55,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -122,9 +128,16 @@ def _rows(graph: str, query: str, nfields: int, timeout: int = 60) -> list[list[
 
 
 def _env_file() -> dict:
+    """Fallback env when the mcp container cannot be read. .env.active (base + active
+    profile, what the container's env_file loads) before .env (base only); within a
+    file the last occurrence of a key wins, as in compose."""
     vals = {}
-    try:
-        for line in Path(MEMORY_DIR, ".env").read_text(encoding="utf-8").splitlines():
+    for fname in (".env.active", ".env"):
+        try:
+            text = Path(MEMORY_DIR, fname).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -132,8 +145,7 @@ def _env_file() -> dict:
                 line = line[len("export "):]
             k, _, v = line.partition("=")
             vals[k.strip()] = v.strip().strip('"').strip("'")
-    except OSError:
-        pass
+        break
     return vals
 
 
@@ -152,6 +164,108 @@ def _llm_env() -> dict:
         if vals.get("MODEL_NAME") and (vals.get("ANTHROPIC_API_KEY") or vals.get("OPENAI_API_KEY")):
             return vals
     return _env_file()
+
+
+# ── LLM routing: read the configuration the way the MCP server does ──────────────
+# The server (graphiti mcp_server, config/schema.py + services/factories.py) picks the
+# LLM client from `llm.provider` in config.yaml, after expanding ${VAR:default} against
+# its environment. The Anthropic client is built WITHOUT a base_url, so the SDK falls
+# back to $ANTHROPIC_BASE_URL (how a LiteLLM gateway is wired in); the OpenAI client
+# likewise falls back to $OPENAI_BASE_URL. This script used to route on the model-name
+# prefix instead ("claude*" → api.anthropic.com, everything else → OpenAI), which sent a
+# gateway alias such as MODEL_NAME=extractie to api.openai.com (model_not_found, 42 days
+# of failed weekly runs until 2026-10-11).
+
+# Same pattern and semantics as YamlSettingsSource._expand_env_vars in the server.
+_ENV_EXPR = re.compile(r"\$\{([^:}]+)(:([^}]*))?\}")
+_SCHEMA_DEFAULTS = {"provider": "openai", "model": "gpt-4o-mini"}  # LLMConfig defaults
+
+
+def _expand(value: str, env: dict):
+    """Expand ${VAR} / ${VAR:default} exactly as the server does: the variable wins when
+    it is SET (even to ''), else the default; a value that is one whole expression and
+    expands to '' becomes None (the server then falls back to the schema default)."""
+    def rep(m):
+        return env.get(m.group(1), m.group(3) if m.group(3) is not None else "")
+    full = _ENV_EXPR.fullmatch(value)
+    if full:
+        out = rep(full)
+        return None if out.strip() == "" else out
+    return _ENV_EXPR.sub(rep, value)
+
+
+def _llm_yaml_fields(config_text: str) -> dict:
+    """The raw `provider` and `model` scalars of the top-level `llm:` block. A tiny
+    line parser on purpose: the NAS python has no PyYAML, and these two keys are plain
+    scalars (quotes and trailing comments are stripped)."""
+    fields, in_llm, indent = {}, False, None
+    for raw in config_text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[0].isspace():
+            in_llm = raw.split("#", 1)[0].strip() == "llm:"
+            indent = None
+            continue
+        if not in_llm:
+            continue
+        lead = len(raw) - len(raw.lstrip())
+        if indent is None:
+            indent = lead
+        if lead != indent:
+            continue  # nested deeper (providers.*) — not ours
+        key, sep, val = raw.strip().partition(":")
+        if sep and key in ("provider", "model"):
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            fields[key] = val
+    return fields
+
+
+def _resolve_llm(env: dict, config_text: str) -> dict:
+    """{provider, model, url, headers} for the extraction LLM, resolved like the MCP
+    server resolves it. Pure function (no I/O) so the routing is testable per profile."""
+    fields = _llm_yaml_fields(config_text)
+    resolved = {}
+    for key, default in _SCHEMA_DEFAULTS.items():
+        val = _expand(fields[key], env) if key in fields else None
+        resolved[key] = str(val).strip() if val not in (None, True, False) else default
+    provider = resolved["provider"].lower()
+    model = resolved["model"]
+    if provider == "anthropic":
+        key = env.get("ANTHROPIC_API_KEY", "")
+        if not key:
+            raise RuntimeError("llm.provider=anthropic but ANTHROPIC_API_KEY is empty")
+        base = env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+        return {"provider": provider, "model": model,
+                "url": f"{base.rstrip('/')}/v1/messages",
+                "headers": {"x-api-key": key, "anthropic-version": "2023-06-01"}}
+    if provider == "openai":
+        key = env.get("OPENAI_API_KEY", "")
+        if not key:
+            raise RuntimeError("llm.provider=openai but OPENAI_API_KEY is empty")
+        base = (env.get("OPENAI_BASE_URL") or env.get("OPENAI_API_URL")
+                or "https://api.openai.com/v1")
+        return {"provider": provider, "model": model,
+                "url": f"{base.rstrip('/')}/chat/completions",
+                "headers": {"Authorization": f"Bearer {key}"}}
+    raise RuntimeError(f"llm.provider={provider!r} is not supported by consolidate.py "
+                       f"(anthropic and openai only) — refusing rather than guessing an endpoint")
+
+
+def _llm_config_text() -> str:
+    """The config.yaml the MCP server reads: first the copy inside the running
+    container (CONFIG_PATH), then $MEMORY_DIR/config.yaml (the file mounted there)."""
+    rc, out, _err = _run(
+        f'{DOCKER} exec {MCP_SVC} sh -c \'cat "${{CONFIG_PATH:-/app/mcp/config/config.yaml}}"\'',
+        timeout=30)
+    if rc == 0 and "llm:" in out:
+        return out
+    try:
+        return Path(MEMORY_DIR, "config.yaml").read_text(encoding="utf-8")
+    except OSError as e:
+        raise RuntimeError(f"config.yaml not readable in the mcp container nor at "
+                           f"{MEMORY_DIR}/config.yaml: {e}") from e
 
 
 # Free-text fields that precede the last field get their '|' replaced in-query,
@@ -267,14 +381,13 @@ def _post_json(url: str, payload: dict, headers: dict) -> dict:
 
 
 def _llm(prompt: str) -> dict:
-    """Volgt de extractie-LLM van de stack: claude-* modellen gaan naar de Anthropic
-    Messages-API (zoals graphiti's factory dat doet); anders OpenAI chat/completions.
-    Zonder deze routing ging MODEL_NAME=claude-sonnet-5 naar api.openai.com (429,
-    dry-run 2026-07-23)."""
-    env = _llm_env()
-    model = env.get("MODEL_NAME", "")
-    akey = env.get("ANTHROPIC_API_KEY", "")
-    if model.startswith("claude") and akey:
+    """Follows the stack's extraction LLM as the MCP server resolves it (_resolve_llm):
+    provider=anthropic → Messages API (direct or via a gateway on ANTHROPIC_BASE_URL),
+    provider=openai → chat/completions."""
+    route = _resolve_llm(_llm_env(), _llm_config_text())
+    model = route["model"]
+    print(f"  · LLM: provider={route['provider']} model={model} endpoint={route['url']}")
+    if route["provider"] == "anthropic":
         # Forced tool-use = gegarandeerd schema-conforme output; vrije-tekst-JSON
         # bleek onbetrouwbaar (JSONDecodeError, run 2026-07-23). Thinking uit: dat
         # at anders het hele max_tokens-budget op vóór er output kwam.
@@ -298,13 +411,13 @@ def _llm(prompt: str) -> dict:
                             "properties": {"les": {"type": "string"},
                                            "toelichting": {"type": "string"}}}}}}}
         body = _post_json(
-            "https://api.anthropic.com/v1/messages",
+            route["url"],
             {"model": model, "max_tokens": 8192,
              "thinking": {"type": "disabled"},
              "tools": [tool],
              "tool_choice": {"type": "tool", "name": "lever_consolidatie"},
              "messages": [{"role": "user", "content": prompt}]},
-            {"x-api-key": akey, "anthropic-version": "2023-06-01"})
+            route["headers"])
         out = next((b.get("input") for b in body.get("content", [])
                     if isinstance(b, dict) and b.get("type") == "tool_use"), None)
         if not isinstance(out, dict):
@@ -316,17 +429,12 @@ def _llm(prompt: str) -> dict:
             "promotie_kandidaten": _coerce(out.get("promotie_kandidaten"), ("les",)),
         }
     else:
-        key = env.get("OPENAI_API_KEY", "")
-        if not key:
-            raise RuntimeError("geen bruikbare LLM-config in .env "
-                               "(MODEL_NAME/ANTHROPIC_API_KEY of OPENAI_API_KEY)")
-        base = env.get("OPENAI_API_URL") or env.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
         body = _post_json(
-            f"{base.rstrip('/')}/chat/completions",
-            {"model": model or "gpt-5.4-mini",
+            route["url"],
+            {"model": model,
              "messages": [{"role": "user", "content": prompt}],
              "response_format": {"type": "json_object"}},
-            {"Authorization": f"Bearer {key}"})
+            route["headers"])
         text = body["choices"][0]["message"]["content"].strip()
     if text.startswith("```"):
         text = text.strip("`")
