@@ -31,6 +31,11 @@ This replacement keeps the exact public interface of the original QueueService b
     stops reading/writing) so the two never write the same graph concurrently — the
     corruption class that a single in-process consumer alone cannot prevent.
 
+  - optionally passes extra extraction instructions to graphiti-core
+    (`custom_extraction_instructions`, appended to the extract_nodes and extract_edges
+    prompts) from a text file named by AIMEM_EXTRACTION_INSTRUCTIONS_FILE; unset or empty
+    = no instructions, the request is unchanged.
+
 Installed by the Dockerfile as /app/mcp/src/services/queue_service.py. The companion
 patch-durable-queue.py passes entity_types to initialize() at the server call site.
 """
@@ -43,6 +48,7 @@ import json
 import logging
 import os
 import urllib.request
+from pathlib import Path
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -65,6 +71,26 @@ TRANSIENT_MARKERS = ('rate limit', '429', 'timeout', 'timed out', 'connection',
                      'overloaded', '503', '529', 'temporarily', 'sanitizer')
 SANITIZER_URL = os.environ.get('SANITIZER_URL', '').rstrip('/')
 SANITIZER_DEPTH = os.environ.get('SANITIZER_DEPTH', 'quick')
+# Extra extraction instructions for graphiti-core's `custom_extraction_instructions` (0.28.x:
+# appended to the extract_nodes and extract_edges prompts). The variable names a UTF-8 text
+# file; lines starting with '#' are comments and are not sent. Unset or empty = None, which is
+# exactly the stock request. A path that is set but unreadable or empty fails the import (and
+# so the container start): a run that silently lost its instructions would look like one that
+# had them.
+EXTRACTION_INSTRUCTIONS_FILE = os.environ.get('AIMEM_EXTRACTION_INSTRUCTIONS_FILE', '').strip()
+
+
+def _load_extraction_instructions(path: str) -> str | None:
+    if not path:
+        return None
+    lines = Path(path).read_text(encoding='utf-8').splitlines()
+    text = '\n'.join(ln for ln in lines if not ln.lstrip().startswith('#')).strip()
+    if not text:
+        raise ValueError(f'AIMEM_EXTRACTION_INSTRUCTIONS_FILE={path} has no instruction text')
+    return text
+
+
+EXTRACTION_INSTRUCTIONS = _load_extraction_instructions(EXTRACTION_INSTRUCTIONS_FILE)
 
 
 def _idempotency_key(group_id: str, name: str, source_description: str, content: str) -> str:
@@ -134,6 +160,10 @@ class QueueService:
         self._consumer_task = asyncio.create_task(self._consume())
         backlog = await self._redis.xlen(STREAM)
         logger.info(f'Durable queue service initialized (stream={STREAM}, backlog={backlog})')
+        if EXTRACTION_INSTRUCTIONS:
+            digest = hashlib.sha256(EXTRACTION_INSTRUCTIONS.encode('utf-8')).hexdigest()[:12]
+            logger.info(f'Extraction instructions ACTIVE: {EXTRACTION_INSTRUCTIONS_FILE} '
+                        f'({len(EXTRACTION_INSTRUCTIONS)} chars, sha256 {digest})')
         if SANITIZER_URL:
             logger.info(f'Hygiene gate ACTIVE: content sanitized via {SANITIZER_URL} '
                         f'(depth={SANITIZER_DEPTH}) before extraction')
@@ -303,6 +333,7 @@ class QueueService:
                     reference_time=datetime.now(timezone.utc),
                     entity_types=self._entity_types,
                     uuid=f.get('uuid') or None,
+                    custom_extraction_instructions=EXTRACTION_INSTRUCTIONS,
                 )
             if key:
                 await self._redis.sadd(_processed_set(group_id), key)
