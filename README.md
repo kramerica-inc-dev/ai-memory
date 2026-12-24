@@ -46,6 +46,12 @@ edits — via a small control plane (`memctl.sh` + `profiles/`).
   refusal; a second refusal dead-letters at once. Fallback-extracted episodes carry
   `[llm-fallback: <model>]` in their `source_description` and an entry in the stream
   `aimem:llm-fallback`. Empty = off (one retry on the primary model, then the dead-letter).
+- **No stalled deliveries.** An entry the queue consumer received but never acked, requeued or
+  dead-lettered (an error outside its retry path) is claimed back after
+  `AIMEM_QUEUE_RECLAIM_IDLE_S` (default 1800 s, checked every `AIMEM_QUEUE_RECLAIM_INTERVAL_S`,
+  default 300 s) and retried as one more attempt; one that keeps stalling dead-letters with
+  reason `stalled`. `reconcile` reports a pending entry older than `QUEUE_PENDING_STALE_S`
+  (default 3600 s) as `STALLED n`.
 - **Model names are examples.** The `gpt-5.4-mini` / `claude-sonnet-5` / `gemini-2.5-flash` /
   `bge-m3` defaults are just presets — you pick your own provider + model per profile/env. See
   "Choosing your models" in `docs/DEPLOY.md`.

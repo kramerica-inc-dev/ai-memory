@@ -214,6 +214,12 @@ detached), and the tool enforces the same guarantees as the daily MCP path:
 - **No silent loss** — a batch that fails after retries is written to `aimem:dead`, not dropped;
 - **Observable** — `aimem:heartbeat:bulk`, and the consumer heartbeat `aimem:heartbeat:consumer`
   that `reconcile` reports (a stale `processing` heartbeat past `CONSUMER_STALL_WARN` is a stall).
+- **Stalled deliveries are reclaimed** — the consumer claims back its own pending entries idle for
+  more than `AIMEM_QUEUE_RECLAIM_IDLE_S` (default 1800 s; keep it well above your longest
+  `add_episode`), never while the writer lock is held, and counts each unfinished delivery as an
+  attempt (reason `stalled` at `QUEUE_MAX_ATTEMPTS`). `reconcile` flags a pending entry older than
+  `QUEUE_PENDING_STALE_S` (default 3600 s) as `STALLED n`. Until that entry is gone the backlog is
+  nonzero, which also keeps `reconcile --fix` from sweeping orphans.
 
 **Always clear `aimem:processed` together with a graph wipe** (`memctl reindex` does; a manual
 `GRAPH.DELETE` does not) — otherwise re-ingest is a no-op and the graph stays empty.

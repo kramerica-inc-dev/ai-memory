@@ -26,6 +26,15 @@ This replacement keeps the exact public interface of the original QueueService b
   - publishes a heartbeat (`aimem:heartbeat:consumer`) so a stalled consumer is
     observable (reconcile shows its age + processed count) instead of looking identical
     to a slow-but-healthy one;
+  - reclaims its own stalled deliveries: an entry that was delivered but never acked,
+    requeued or dead-lettered stays in the consumer group's pending list (PEL), and the
+    live read (`>`) never returns it again. Every AIMEM_QUEUE_RECLAIM_INTERVAL_S (default
+    300 s) the consumer claims back pending entries idle for more than
+    AIMEM_QUEUE_RECLAIM_IDLE_S (default 1800 s) and handles them as one more attempt (the
+    PEL delivery count is the durable counter); one that keeps stalling goes to the
+    dead-letter with reason `stalled` after MAX_ATTEMPTS. Before this, such an entry waited
+    for the next container restart (2026-12-02 .. 12-24: 22 days, and the queue looked
+    busy the whole time, which suppressed reconcile's orphan sweep);
   - cooperates with the mass-ingest tool via a cross-process writer lock
     (`aimem:writer-lock`): when a bulk_ingest run holds it, this consumer PAUSES (it
     stops reading/writing) so the two never write the same graph concurrently — the
@@ -63,6 +72,7 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.request
 from pathlib import Path
 from collections.abc import Awaitable, Callable
@@ -78,12 +88,21 @@ logger = logging.getLogger(__name__)
 STREAM = 'aimem:queue'
 DEAD = 'aimem:dead'
 PROCESSED_PREFIX = 'aimem:processed:'    # per-group idempotency sets (see _processed_set)
-HEARTBEAT = 'aimem:heartbeat:consumer'   # {state, ts, count, name}, refreshed each step
+HEARTBEAT = 'aimem:heartbeat:consumer'   # {state, ts, count, name, entry}, refreshed each step
 FALLBACK_LOG = 'aimem:llm-fallback'      # one entry per episode extracted by the fallback model
 WRITER_LOCK = 'aimem:writer-lock'        # held by bulk_ingest during a mass run
 GROUP = 'workers'
 CONSUMER = 'main'
 MAX_ATTEMPTS = int(os.environ.get('QUEUE_MAX_ATTEMPTS', '5'))
+# Reclaim of stalled deliveries (see the module docstring). The idle threshold must stay well
+# above the longest normal add_episode (1-4 min typical, reconcile's stall warning at 10 min,
+# LLM calls time out at 300 s each). Within this process a reclaim can never hit an entry in
+# progress: it runs in the consumer loop between two entries. The threshold (and the heartbeat
+# check in _reclaim_stalled) guards against a second process that would hold one. Interval 0
+# turns the reclaim off; the start-up pass over the pending list stays.
+RECLAIM_IDLE_S = int(os.environ.get('AIMEM_QUEUE_RECLAIM_IDLE_S', '1800'))
+RECLAIM_INTERVAL_S = int(os.environ.get('AIMEM_QUEUE_RECLAIM_INTERVAL_S', '300'))
+RECLAIM_BATCH = 10
 TRANSIENT_MARKERS = ('rate limit', '429', 'timeout', 'timed out', 'connection',
                      'overloaded', '503', '529', 'temporarily', 'sanitizer')
 SANITIZER_URL = os.environ.get('SANITIZER_URL', '').rstrip('/')
@@ -298,14 +317,15 @@ class QueueService:
 
     # ── observability + cross-process cooperation ────────────────────────────
 
-    async def _heartbeat(self, state: str, name: str = '') -> None:
-        """Publish liveness so a stall is visible. `state` is processing|idle|paused."""
+    async def _heartbeat(self, state: str, name: str = '', entry: str = '') -> None:
+        """Publish liveness so a stall is visible. `state` is processing|idle|paused; `entry` is
+        the stream id being processed (the reclaim never takes that one while it is fresh)."""
         if self._redis is None:
             return
         try:
             await self._redis.set(HEARTBEAT, json.dumps({
                 'state': state, 'ts': datetime.now(timezone.utc).isoformat(),
-                'count': self._count, 'name': name[:80],
+                'count': self._count, 'name': name[:80], 'entry': entry,
             }))
         except Exception:  # noqa: BLE001 — heartbeat must never break the consumer
             pass
@@ -326,13 +346,21 @@ class QueueService:
         assert self._redis is not None
         logger.info('Durable queue consumer started (crash recovery first, then live)')
         cursor = '0'          # '0' = this consumer's pending (pre-crash) entries first
+        last_reclaim = time.monotonic()
         while True:
+            handling = None   # entry id while _handle runs, for the error log below
             try:
                 # Yield the graph entirely while a mass-ingest run holds the writer lock:
                 # do not even read an entry (an unacked read would stall a pending entry).
                 if await self._bulk_holds_lock():
                     await self._heartbeat('paused')
                     await asyncio.sleep(5)
+                    continue
+                # Live phase only: the start-up pass ('0') walks the pending list anyway.
+                if (cursor == '>' and RECLAIM_INTERVAL_S > 0
+                        and time.monotonic() - last_reclaim >= RECLAIM_INTERVAL_S):
+                    last_reclaim = time.monotonic()
+                    await self._reclaim_stalled()
                     continue
                 resp = await self._redis.xreadgroup(
                     GROUP, CONSUMER, {STREAM: cursor}, count=1,
@@ -347,7 +375,9 @@ class QueueService:
                 entry_id, fields = resp[0][1][0]
                 if cursor != '>':
                     cursor = entry_id  # walk the pending list
+                handling = entry_id
                 await self._handle(entry_id, fields)
+                handling = None
             except asyncio.CancelledError:
                 logger.info('Durable queue consumer cancelled')
                 return
@@ -367,15 +397,89 @@ class QueueService:
                             continue
                         logger.error(f'Failed to recreate {STREAM}/{GROUP}: {e2}')
                 logger.error(f'Queue consumer error (continuing): {e}')
+                if handling:
+                    # The entry was neither acked, requeued nor dead-lettered: it stays in the
+                    # pending list until the reclaim (or a restart) picks it up again. It is no
+                    # longer in progress, so the heartbeat must not keep claiming it is.
+                    logger.error(f'Queue entry {handling} left pending by that error; reclaimed '
+                                 f'after {RECLAIM_IDLE_S}s idle')
+                    await self._heartbeat('idle')
                 await asyncio.sleep(5)
+
+    async def _reclaim_stalled(self) -> int:
+        """Claim back this group's pending entries idle for more than RECLAIM_IDLE_S and handle
+        them, one more attempt each. Returns the number of entries claimed.
+
+        A pending entry was delivered and never acked, requeued or dead-lettered: an error
+        outside _handle's retry path (a Redis error in the failure handling, or a reply of
+        XREADGROUP lost after the server had delivered). The live read ('>') never returns it
+        again, so without this it waits for the next restart. The PEL delivery count is the
+        attempt counter: the entry's own `attempt` field cannot change, a delivery that ended
+        without an ack counts as one try, and at MAX_ATTEMPTS the entry goes to the
+        dead-letter with reason `stalled`. No episode content is logged."""
+        assert self._redis is not None
+        idle_ms = RECLAIM_IDLE_S * 1000
+        pending = await self._redis.xpending_range(STREAM, GROUP, min='-', max='+',
+                                                   count=RECLAIM_BATCH, idle=idle_ms)
+        if not pending:
+            return 0
+        hb = await self._heartbeat_state()
+        claimed = 0
+        for p in pending:
+            eid = p['message_id']
+            delivered = int(p.get('times_delivered') or 1)
+            idle_s = int(p.get('time_since_delivered') or 0) // 1000
+            if (hb.get('state') == 'processing' and hb.get('entry') == eid
+                    and hb.get('age', RECLAIM_IDLE_S) < RECLAIM_IDLE_S):
+                logger.info(f'Queue entry {eid} pending {idle_s}s but a fresh heartbeat has it '
+                            f'in progress; not reclaimed')
+                continue
+            # Never take an entry while a bulk run holds the writer lock (single writer).
+            if await self._bulk_holds_lock():
+                break
+            # XCLAIM re-checks the idle time atomically: an entry touched since XPENDING is
+            # not returned. It resets the idle time and raises the delivery count.
+            got = await self._redis.xclaim(STREAM, GROUP, CONSUMER, idle_ms, [eid])
+            if not got:
+                continue    # claimed elsewhere, or gone (Redis 7 drops a deleted entry itself)
+            cid, fields = got[0]
+            if cid is None or not fields:
+                # pending but deleted from the stream (Redis < 7): nothing left to process
+                await self._redis.xack(STREAM, GROUP, eid)
+                logger.warning(f'Reclaimed queue entry {eid} no longer exists in {STREAM}; acked')
+                continue
+            claimed += 1
+            attempt = int(fields.get('attempt', '0')) + delivered
+            logger.warning(f'Reclaimed stalled queue entry {eid} (idle {idle_s}s, delivered '
+                           f'{delivered}x without ack; attempt {attempt + 1})')
+            f = {**fields, 'attempt': str(attempt)}
+            if attempt >= MAX_ATTEMPTS:
+                await self._dead_letter(
+                    eid, f, f'stalled: delivered {delivered}x without ack or requeue '
+                            f'(idle {idle_s}s)', 'stalled', attempt - 1)
+                continue
+            try:
+                await self._handle(eid, f)
+            except Exception as e:  # noqa: BLE001 — the next round reclaims it again
+                logger.error(f'Queue entry {eid} left pending again after reclaim: {e}')
+                await self._heartbeat('idle')
+        return claimed
+
+    async def _heartbeat_state(self) -> dict:
+        """Current heartbeat with its age in seconds under 'age'; {} when absent/unreadable."""
+        try:
+            raw = await self._redis.get(HEARTBEAT)
+            hb = json.loads(raw) if raw else {}
+            hb['age'] = (datetime.now(timezone.utc)
+                         - datetime.fromisoformat(hb['ts'])).total_seconds()
+            return hb
+        except Exception:  # noqa: BLE001
+            return {}
 
     async def _handle(self, entry_id: str, f: dict) -> None:
         assert self._redis is not None
         group_id, key = f.get('group_id', ''), f.get('key', '')
         attempt = int(f.get('attempt', '0'))
-        if key and await self._redis.sismember(_processed_set(group_id), key):
-            await self._ack(entry_id)
-            return
         try:
             episode_type = EpisodeType[f.get('source', 'text')]
         except KeyError:
@@ -387,12 +491,17 @@ class QueueService:
         if fallback:
             source_description += _fallback_marker(fallback)
         try:
+            # Inside the try: a Redis error here is a transient failure (requeue with backoff),
+            # not an escape that leaves the entry pending.
+            if key and await self._redis.sismember(_processed_set(group_id), key):
+                await self._ack(entry_id)
+                return
             logger.info(f'Processing episode {f.get("name", "?")[:60]!r} for group {group_id} '
                         f'(attempt {attempt + 1}'
                         + (f', fallback model {fallback!r}' if fallback else '') + ')')
             # Heartbeat BEFORE the (up to minutes-long) add_episode, so a slow episode
             # is distinguishable from a hang: readers see state=processing + a fresh ts.
-            await self._heartbeat('processing', f.get('name', ''))
+            await self._heartbeat('processing', f.get('name', ''), entry_id)
             content = await self._sanitize(f.get('content', ''))
             async with self._exec_lock:
                 # The model is swapped on the shared client for this one episode and restored in

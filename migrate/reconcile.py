@@ -31,7 +31,14 @@ Global:
      cannot be read (no failed_at, no parseable stream id, or the server-side read failed)
      stays a finding: never green on what could not be observed.
   6. queue backlog — `aimem:queue` length above QUEUE_BACKLOG_WARN (default 50)
-     means the consumer is stalled or the provider is degraded.
+     means the consumer is stalled or the provider is degraded. Next to it, stalled
+     deliveries: an entry in the consumer group's pending list (delivered, never acked)
+     idle for more than QUEUE_PENDING_STALE_S (default 3600) is a finding, `STALLED n` in
+     the summary. The consumer claims such entries back after 30 min; one that is still
+     pending an hour later means that reclaim is not running. On 2026-12-02 .. 12-24 one
+     such entry sat there for 22 days, visible only as backlog=1, and kept --fix (the
+     orphan sweep) suppressed the whole time. Read through XPENDING inside a Lua script:
+     ids and idle times only, never episode content. A read that fails is a finding too.
   7. reachability — FalkorDB must answer PING; an unreachable DB is CRITICAL
      (a monitoring run that cannot observe anything must not report green).
   8. sanitizer reachability — the hygiene gate on the MCP write path is FAIL-CLOSED:
@@ -113,9 +120,12 @@ QUEUE_STREAM = "aimem:queue"
 DEAD_STREAM = "aimem:dead"
 WRITER_LOCK = "aimem:writer-lock"
 HEARTBEAT = "aimem:heartbeat:consumer"
+QUEUE_GROUP = "workers"
 BACKLOG_WARN = int(os.environ.get("QUEUE_BACKLOG_WARN", "50"))
 STALL_WARN = int(os.environ.get("CONSUMER_STALL_WARN", "600"))  # s; > worst-case episode
 DEAD_REVIEW_AFTER_H = float(os.environ.get("DEAD_LETTER_REVIEW_AFTER_H", "24"))
+# Twice the consumer's reclaim threshold (AIMEM_QUEUE_RECLAIM_IDLE_S, 1800 s).
+PENDING_STALE_S = int(os.environ.get("QUEUE_PENDING_STALE_S", "3600"))
 DL_SENTINEL = "AIMEMDL|"
 # Server-side projection of the dead-letter stream to `id|failed_at|reason` per entry. The
 # entries carry the full episode content, which can span lines and must not pass through
@@ -130,6 +140,22 @@ DEAD_LUA = (
     'if f[i]=="failed_at" then a=f[i+1] elseif f[i]=="reason" then r=f[i+1] end '
     'end '
     'o[#o+1]="AIMEM".."DL|"..e[1].."|"..a.."|"..r '
+    'end '
+    'return o'
+)
+PQ_SENTINEL = "AIMEMPQ|"
+# Server-side projection of the queue's pending list: `OK` first (the read worked), then
+# `id|idle-ms|deliveries` per entry idle longer than ARGV[2] ms. XPENDING returns metadata
+# only; the script keeps it that way and makes "nothing pending" distinguishable from "read
+# failed" (no OK line). A missing stream counts as nothing pending (the consumer recreates
+# it). Same quoting constraints as DEAD_LUA.
+PENDING_LUA = (
+    'if redis.call("EXISTS",KEYS[1])==0 then return {"AIMEM".."PQ|OK"} end '
+    'local r=redis.pcall("XPENDING",KEYS[1],ARGV[1],"IDLE",tonumber(ARGV[2]),"-","+",1000) '
+    'if type(r)=="table" and r.err then return {"AIMEM".."PQ|ERR"} end '
+    'local o={"AIMEM".."PQ|OK"} '
+    'for _,e in ipairs(r) do '
+    'o[#o+1]="AIMEM".."PQ|"..e[1].."|"..tostring(e[3]).."|"..tostring(e[4]) '
     'end '
     'return o'
 )
@@ -291,6 +317,23 @@ def _dead_letter_split(entries: list[tuple[str, str, str]], now: datetime,
         else:
             fresh[tag] += 1
     return fresh, old
+
+
+def _stalled_pending(min_idle_s: int) -> list[tuple[str, int, int]] | None:
+    """(stream id, idle seconds, deliveries) per pending queue entry idle > min_idle_s;
+    None when the read failed (no OK line from the script)."""
+    out = _redis(f"EVAL '{PENDING_LUA}' 1 {QUEUE_STREAM} {QUEUE_GROUP} {int(min_idle_s) * 1000}")
+    ok, rows = False, []
+    for line in out.splitlines():
+        i = line.find(PQ_SENTINEL)
+        if i < 0:
+            continue
+        parts = line[i + len(PQ_SENTINEL):].rstrip().split("|")
+        if parts == ["OK"]:
+            ok = True
+        elif len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            rows.append((parts[0], int(parts[1]) // 1000, int(parts[2])))
+    return rows if ok else None
 
 
 def _reasons(c: Counter) -> str:
@@ -650,6 +693,23 @@ def main(argv) -> int:
                   f"{win} ({_reasons(old)}) — not counted in the exit code; inspect with "
                   f"memctl dead-letter --list, then replay or purge")
             review_l.append(f"DEAD-LETTER {n} older than {win} ({_reasons(old)})")
+    # stalled deliveries — delivered but never acked; the live read never returns them again
+    stalled = _stalled_pending(PENDING_STALE_S)
+    if stalled is None:
+        print(f"  ✗ PENDING UNOBSERVED: the pending list of {QUEUE_STREAM} could not be read — "
+              f"a stalled delivery would go unseen; not green until it can")
+        findings += 1
+        find_l.append("PENDING UNOBSERVED")
+    elif stalled:
+        oldest = max(s[1] for s in stalled)
+        print(f"  ✗ STALLED: {len(stalled)} queue entr{'y' if len(stalled) == 1 else 'ies'} "
+              f"delivered but not acknowledged for more than {PENDING_STALE_S}s (oldest "
+              f"{oldest / 3600:.1f}h, deliveries {max(s[2] for s in stalled)}) — the consumer's "
+              f"reclaim did not pick {'it' if len(stalled) == 1 else 'them'} up (image without "
+              f"the reclaim, or AIMEM_QUEUE_RECLAIM_INTERVAL_S=0); a restart of graphiti-mcp "
+              f"processes it. While it stays, the backlog is nonzero and --fix stays suppressed")
+        findings += 1
+        find_l.append(f"STALLED {len(stalled)}")
     if queued is not None and queued > BACKLOG_WARN:
         print(f"  ✗ BACKLOG: {queued} queued episodes (> {BACKLOG_WARN}) — consumer stalled "
               f"or provider degraded; check the graphiti-mcp logs")
