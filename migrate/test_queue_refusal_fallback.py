@@ -143,7 +143,8 @@ class FakeGraphiti:
 
     async def add_episode(self, **kw):
         model = self.llm_client.model
-        self.calls.append({'model': model, 'source_description': kw['source_description']})
+        self.calls.append({'model': model, 'source_description': kw['source_description'],
+                           'reference_time': kw.get('reference_time')})
         for m in (self.served or [model]):
             CLIENT_LOG.info(f'aimem-llm path=parse effort=medium tool_choice=- model={m} stop=end_turn '
                             f'in=10 out=10 blocks=text')
@@ -162,8 +163,10 @@ def make_service(graphiti) -> tuple:
     return svc, svc._redis
 
 
+# As add_episode writes it, submitted_at included (test_queue_dating.py covers entries without).
 ENTRY = {'group_id': 'personal', 'name': 'Diagnose B', 'content': 'x', 'source_description': 'sessie',
-         'source': 'text', 'uuid': '', 'key': 'k1', 'attempt': '0'}
+         'source': 'text', 'uuid': '', 'key': 'k1', 'attempt': '0',
+         'submitted_at': '2026-12-24T09:00:00+00:00'}
 
 
 async def drive(svc, r, max_steps=10) -> None:

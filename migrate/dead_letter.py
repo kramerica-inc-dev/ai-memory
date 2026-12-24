@@ -19,10 +19,18 @@ Replay is idempotent: an entry whose idempotency key is already in its group's p
 set (it landed since it was parked) is dropped, not re-ingested. Re-enqueued items go back through
 the normal consumer (single-writer, sanitizer, dead-letter) — so a replay can itself
 re-quarantine a still-poison episode instead of looping forever.
+
+Dating: a replay keeps the episode's original submission time (`submitted_at`) and its
+`valid_at`, so it is not dated by the replay. A legacy entry from before submitted_at existed
+has lost it: the dead-letter's own stream id and `failed_at` are failure moments, and the
+original queue entry is gone. Such an entry is replayed with submitted_at = now and
+`submitted_at_source=unknown`, which the consumer writes into the episode as
+`[submitted: unknown]`; the replay prints which entries that concerns.
 """
 import sys, os, json, asyncio, argparse
 from urllib.parse import urlparse
 from collections import Counter
+from datetime import datetime, timezone
 import redis.asyncio as aioredis
 
 DEAD = "aimem:dead"
@@ -44,6 +52,17 @@ def redis_connect() -> aioredis.Redis:
 
 def _group(f: dict) -> str:
     return f.get("group_id") or f.get("group") or "?"
+
+
+def _dating_fields(f: dict) -> tuple[dict, str]:
+    """(submitted_at / submitted_at_source / valid_at to carry into the queue, source used).
+    Never failed_at or the dead-letter's stream id: those are the moment it failed."""
+    out = {k: f[k] for k in ("submitted_at", "submitted_at_source", "valid_at") if f.get(k)}
+    if out.get("submitted_at"):
+        return out, out.get("submitted_at_source", "field")
+    out["submitted_at"] = datetime.now(timezone.utc).isoformat()
+    out["submitted_at_source"] = "unknown"
+    return out, "unknown"
 
 
 def _match(f: dict, reason: str, group: str) -> bool:
@@ -83,7 +102,9 @@ async def main():
             print(f"  by group:  {dict(by_group)}")
             for eid, f in sel:
                 print(f"  · {eid}  [{f.get('reason','other')}] {_group(f)} :: "
-                      f"{f.get('name','?')[:60]}  — {f.get('error','')[:80]}")
+                      f"{f.get('name','?')[:60]}  (submitted {f.get('submitted_at', '?')[:19]}"
+                      + (f", valid_at {f['valid_at'][:19]}" if f.get('valid_at') else "")
+                      + f")  — {f.get('error','')[:80]}")
             return 0
 
         if a.purge:
@@ -97,7 +118,7 @@ async def main():
             return 0
 
         # --replay
-        replayed = already = skipped = 0
+        replayed = already = skipped = undated = 0
         for eid, f in sel:
             grp = _group(f)
             if grp == "?":
@@ -114,17 +135,23 @@ async def main():
                 await r.xdel(DEAD, eid)          # landed since it was parked -> just drop
                 already += 1
                 continue
+            dating, dated_by = _dating_fields(f)
+            if dated_by == "unknown":
+                undated += 1
+                print(f"  ~ {eid}: no submitted_at (legacy entry); replayed as "
+                      f"[submitted: unknown] (name={f.get('name', '?')[:50]!r})")
             await r.xadd(QUEUE, {
                 "group_id": grp, "name": f.get("name", ""),
                 "content": f.get("content", ""),
                 "source_description": f.get("source_description", ""),
                 "source": f.get("source", "text"), "uuid": f.get("uuid", ""),
-                "key": key, "attempt": "0",
+                "key": key, "attempt": "0", **dating,
             })
             await r.xdel(DEAD, eid)
             replayed += 1
         print(f"replayed {replayed} to {QUEUE}; dropped {already} already-processed"
-              + (f"; skipped {skipped} without usable group_id" if skipped else "") + ". "
+              + (f"; skipped {skipped} without usable group_id" if skipped else "")
+              + (f"; {undated} without a recorded submission time" if undated else "") + ". "
               f"The consumer will drain them (single-writer, sanitizer, dead-letter still apply).")
         return 0
     finally:

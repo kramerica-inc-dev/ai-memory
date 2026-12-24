@@ -52,6 +52,11 @@ edits — via a small control plane (`memctl.sh` + `profiles/`).
   default 300 s) and retried as one more attempt; one that keeps stalling dead-letters with
   reason `stalled`. `reconcile` reports a pending entry older than `QUEUE_PENDING_STALE_S`
   (default 3600 s) as `STALLED n`.
+- **Dated by submission, not processing.** Every queue entry carries `submitted_at`, kept
+  through retries, reclaims, the dead-letter and replays, and an episode is dated by it (its
+  graphiti `reference_time`/`valid_at`) instead of by the moment it finally got processed.
+  `add_memory` takes an optional `valid_at` (ISO date or date-time) for content that held
+  earlier ("status as of ..."); nonsense and far-future dates are refused. See `docs/dating.md`.
 - **Model names are examples.** The `gpt-5.4-mini` / `claude-sonnet-5` / `gemini-2.5-flash` /
   `bge-m3` defaults are just presets — you pick your own provider + model per profile/env. See
   "Choosing your models" in `docs/DEPLOY.md`.

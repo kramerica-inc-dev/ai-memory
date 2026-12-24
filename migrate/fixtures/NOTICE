@@ -1,0 +1,6 @@
+graphiti_mcp_server-upstream-mcp-1.0.2.py is a verbatim copy of
+mcp_server/src/graphiti_mcp_server.py from https://github.com/getzep/graphiti at tag
+mcp-v1.0.2 (the server in zepai/knowledge-graph-mcp:1.0.2-graphiti-0.28.2-standalone),
+Copyright Zep Software, Inc., licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0). It is used only as a test fixture: the
+build-time patches must apply to it (migrate/test_mcp_valid_at.py).

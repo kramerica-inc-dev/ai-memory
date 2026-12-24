@@ -224,6 +224,8 @@ async def ingest_batch(g, r, grp, batch, custom, now):
                                 "source_description": rec.get("source_description", ""),
                                 "source": "text", "uuid": "",
                                 "key": _rec_key(rec), "attempt": "0",
+                                # the batch's reference_time: what a replay must keep
+                                "submitted_at": now.astimezone(timezone.utc).isoformat(),
                                 "error": msg[:400], "reason": reason,
                                 "failed_at": datetime.now(timezone.utc).isoformat()})
         print(f"  [{grp}] dead-lettered {len(fresh)} record(s) (reason={reason})")

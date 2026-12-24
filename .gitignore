@@ -18,6 +18,9 @@ memctl.d/
 .active-profile
 config/mapping.yaml
 
+# ── Local working notes ──
+PLAN.md
+
 # ── Data, backups, ingest ledgers/locks ──
 data/
 backups/

@@ -113,6 +113,13 @@ your provider; keep, adjust, or drop them:
   `clear_graph` in particular had an operator-precedence bug that dropped an *explicit*
   `group_ids` argument once no default existed. Deployments that want a default namespace
   keep setting it in `config.yaml` or the env var. See `patch-mcp-optional-group-id.py`.
+- **valid_at on add_memory** — upstream `add_memory` has no way to say when the content held,
+  and the queue passed `reference_time=now` at processing time, so a retried, reclaimed or
+  replayed episode was dated by the day it finally landed (one parked for 22 days included).
+  That date anchors relative dates, the facts' `valid_at` and graphiti's invalidation direction,
+  so a late old note could invalidate a newer fact. The queue now records `submitted_at` and uses
+  it, or the caller's validated `valid_at`, as `reference_time`. See `patch-mcp-valid-at.py`,
+  `queue_service_durable.py` and `docs/dating.md`.
 - **Cross-graph merge for the read tools** — with one graph per group, a group-graph-aware read
   produces one result list per graph. Appending those and cutting back to the requested maximum
   gave the first graph in `list_graphs()` order the entire budget: measured 2026-08-21, an

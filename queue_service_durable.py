@@ -60,6 +60,20 @@ This replacement keeps the exact public interface of the original QueueService b
     (patch-anthropic-effort.py in the deploy), and a served model other than the configured
     one marks the episode after it landed.
 
+  - dates every episode by when it was submitted, not when it was processed: add_episode
+    stamps `submitted_at` (ISO 8601 UTC) on the stream entry, and every later copy of the
+    entry (requeue, reclaim, dead-letter, dead_letter.py --replay) carries it unchanged. The
+    caller may also pass `valid_at`, the moment the content held ("as of ..."; the MCP tool
+    add_memory takes it via patch-mcp-valid-at.py). Graphiti's reference_time, which becomes
+    the episode's valid_at and anchors relative dates and context retrieval, is `valid_at`
+    when given and `submitted_at` otherwise; graphiti sets created_at itself (processing
+    time). Before this, a retry, reclaim or replay got the processing moment as its date: an
+    episode parked for 22 days was dated on the day it finally landed. Where reference_time
+    no longer shows the submission time, source_description says it: `[submitted: <ISO>]`
+    when valid_at was given, `[submitted: unknown]` for a legacy entry whose submission time
+    was lost (see _ensure_submitted_at). Building a timeline from these fields: docs/dating.md
+    (a Dutch deployment may carry it as docs/datering.md).
+
 Installed by the Dockerfile as /app/mcp/src/services/queue_service.py. The companion
 patch-durable-queue.py passes entity_types to initialize() at the server call site.
 """
@@ -76,7 +90,7 @@ import time
 import urllib.request
 from pathlib import Path
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -126,6 +140,14 @@ FALLBACK_LOG_MAXLEN = 1000
 # because episodes run strictly one at a time.
 LLM_LOGGER = 'graphiti_core.llm_client'
 _SERVED_MODEL = re.compile(r'\baimem-llm\b.*?\bmodel=(\S+)')
+# Dating (see the module docstring). valid_at may lie at most this far ahead: "as of tomorrow"
+# from a client a few time zones east is plausible, anything later is a mistake. Before
+# VALID_AT_MIN_YEAR it is a typo or a parse accident, not the date a stored fact held.
+VALID_AT_MAX_AHEAD = timedelta(days=1)
+VALID_AT_MIN_YEAR = 1900
+# A stream id's millisecond part is the time Redis appended the entry. Earlier than this it is
+# no wall-clock time (hand-made ids, test fixtures) and is not used as a submission time.
+STREAM_ID_MIN = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 
 def _load_extraction_instructions(path: str) -> str | None:
@@ -167,6 +189,104 @@ _FAILURE_MARKERS = (
                  'safeguard refusal', 'stop_reason=refusal', 'blocked by')),
     ('validation', ('validation error', 'field required', 'pydantic', 'value_error')),
 )
+
+
+def _utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso(value: str) -> datetime | None:
+    """An ISO 8601 date or date-time as an aware UTC datetime; naive values count as UTC.
+    None when it does not parse."""
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def normalize_valid_at(value: Any, now: datetime | None = None) -> str | None:
+    """Validate the optional `valid_at` of add_memory: the moment the content held.
+
+    Accepts an ISO 8601 date (`2026-12-02`, read as 00:00 UTC) or date-time
+    (`2026-12-02T14:30:00+01:00`, `...Z`; without an offset it counts as UTC). Returns it as
+    ISO 8601 UTC, or None when not given (None or blank). Raises ValueError, fail-closed, for
+    anything else: not a string, not parseable, before VALID_AT_MIN_YEAR, or more than
+    VALID_AT_MAX_AHEAD in the future. The MCP patch turns that into a refusal of the call."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'valid_at must be an ISO 8601 date or date-time string, '
+                         f'got {type(value).__name__}')
+    text = value.strip()
+    if not text:
+        return None
+    dt = _parse_iso(text) if len(text) <= 64 else None
+    if dt is None:
+        raise ValueError(f'valid_at {text[:64]!r} is not an ISO 8601 date or date-time '
+                         f'(e.g. 2026-12-02 or 2026-12-02T14:30:00+01:00)')
+    if dt.year < VALID_AT_MIN_YEAR:
+        raise ValueError(f'valid_at {text!r} lies before {VALID_AT_MIN_YEAR}')
+    now = now or datetime.now(timezone.utc)
+    if dt > now + VALID_AT_MAX_AHEAD:
+        raise ValueError(f'valid_at {text!r} lies in the future (more than '
+                         f'{VALID_AT_MAX_AHEAD.days} day ahead of {_utc_iso(now)[:16]}Z); '
+                         f'it is the moment the content held, not a deadline')
+    return _utc_iso(dt)
+
+
+def _stream_id_time(entry_id: str) -> datetime | None:
+    """Wall-clock time in a stream id (`<ms>-<seq>`), or None when it is not plausible."""
+    try:
+        dt = datetime.fromtimestamp(int(str(entry_id).split('-', 1)[0]) / 1000, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if dt < STREAM_ID_MIN or dt > datetime.now(timezone.utc) + timedelta(minutes=5):
+        return None
+    return dt
+
+
+def _ensure_submitted_at(entry_id: str, f: dict) -> dict:
+    """The entry with `submitted_at` (and `submitted_at_source` when it was not recorded at
+    submission). Entries written before submitted_at existed get the first available of:
+      1. the field itself (source `field`, the normal case; the entry is returned unchanged);
+      2. the time in the entry's own stream id, but only while it is still the original
+         submission: attempt 0 and not stored by a replay (source `stream-id`). A requeue,
+         a dead-letter and a replay each get a new id, which is a failure or replay moment;
+      3. now (source `unknown`; the episode is marked `[submitted: unknown]`).
+    Must see the fields as stored in the stream, before a reclaim raises `attempt`."""
+    if f.get('submitted_at'):
+        return f
+    t = _stream_id_time(entry_id) if f.get('attempt', '0') == '0' else None
+    source = 'stream-id' if t else 'unknown'
+    t = t or datetime.now(timezone.utc)
+    logger.warning(f'Queue entry {entry_id} has no submitted_at; using {source} ({_utc_iso(t)})')
+    return {**f, 'submitted_at': _utc_iso(t), 'submitted_at_source': source}
+
+
+def _dating(f: dict) -> tuple[datetime, str, str]:
+    """(reference_time, basis, source_description suffix) for an entry that has submitted_at.
+
+    reference_time is valid_at when given, else submitted_at. The submission time stays
+    findable in the graph: without valid_at it IS the episode's valid_at (and created_at minus
+    valid_at is the queue delay), so no marker; with valid_at it is lost unless written down,
+    hence `[submitted: <ISO>]`. An unknown submission time is marked as such."""
+    submitted = _parse_iso(f.get('submitted_at', '')) or datetime.now(timezone.utc)
+    unknown = f.get('submitted_at_source') == 'unknown'
+    valid = _parse_iso(f['valid_at']) if f.get('valid_at') else None
+    if f.get('valid_at') and valid is None:
+        logger.error(f'Queue entry carries an unparseable valid_at {f["valid_at"][:40]!r}; '
+                     f'dated by its submission time instead')
+    marker = ''
+    if unknown:
+        marker = ' [submitted: unknown]'
+    elif valid is not None:
+        marker = f' [submitted: {_utc_iso(submitted)}]'
+    if valid is not None:
+        return valid, 'valid_at', marker
+    return submitted, 'submitted_at', marker
 
 
 def _classify_failure(msg: str) -> str:
@@ -258,9 +378,14 @@ class QueueService:
 
     async def add_episode(self, group_id: str, name: str, content: str,
                           source_description: str, episode_type: Any,
-                          entity_types: Any, uuid: str | None) -> int:
+                          entity_types: Any, uuid: str | None,
+                          valid_at: str | None = None) -> int:
+        """Enqueue one episode. `valid_at` (optional, ISO 8601) is the moment the content held;
+        invalid values raise ValueError (see normalize_valid_at). Not part of the idempotency
+        key: the same content re-sent with another date is still the same episode."""
         if self._redis is None:
             raise RuntimeError('Queue service not initialized. Call initialize() first.')
+        valid_at = normalize_valid_at(valid_at)
         if entity_types is not None:
             self._entity_types = entity_types
         key = _idempotency_key(group_id, name, source_description, content)
@@ -272,6 +397,8 @@ class QueueService:
             'source_description': source_description,
             'source': getattr(episode_type, 'name', str(episode_type)),
             'uuid': uuid or '', 'key': key, 'attempt': '0',
+            'submitted_at': _utc_iso(datetime.now(timezone.utc)),
+            **({'valid_at': valid_at} if valid_at else {}),
         })
         return await self._redis.xlen(STREAM)
 
@@ -449,6 +576,7 @@ class QueueService:
                 logger.warning(f'Reclaimed queue entry {eid} no longer exists in {STREAM}; acked')
                 continue
             claimed += 1
+            fields = _ensure_submitted_at(eid, fields)   # before `attempt` changes below
             attempt = int(fields.get('attempt', '0')) + delivered
             logger.warning(f'Reclaimed stalled queue entry {eid} (idle {idle_s}s, delivered '
                            f'{delivered}x without ack; attempt {attempt + 1})')
@@ -478,6 +606,9 @@ class QueueService:
 
     async def _handle(self, entry_id: str, f: dict) -> None:
         assert self._redis is not None
+        # Every copy made below (requeue, dead-letter) carries submitted_at from here on.
+        f = _ensure_submitted_at(entry_id, f)
+        reference_time, dated_by, dating_marker = _dating(f)
         group_id, key = f.get('group_id', ''), f.get('key', '')
         attempt = int(f.get('attempt', '0'))
         try:
@@ -487,7 +618,7 @@ class QueueService:
         # An entry the primary model refused carries llm=fallback (set below); it stays on the
         # fallback model for every later attempt, also after a transient error.
         fallback = f.get('llm', '') == 'fallback' and REFUSAL_FALLBACK_MODEL or ''
-        source_description = f.get('source_description', '')
+        source_description = f.get('source_description', '') + dating_marker
         if fallback:
             source_description += _fallback_marker(fallback)
         try:
@@ -497,7 +628,8 @@ class QueueService:
                 await self._ack(entry_id)
                 return
             logger.info(f'Processing episode {f.get("name", "?")[:60]!r} for group {group_id} '
-                        f'(attempt {attempt + 1}'
+                        f'(attempt {attempt + 1}, reference_time {_utc_iso(reference_time)} '
+                        f'from {dated_by}'
                         + (f', fallback model {fallback!r}' if fallback else '') + ')')
             # Heartbeat BEFORE the (up to minutes-long) add_episode, so a slow episode
             # is distinguishable from a hang: readers see state=processing + a fresh ts.
@@ -524,7 +656,7 @@ class QueueService:
                         source_description=source_description,
                         source=episode_type,
                         group_id=group_id,
-                        reference_time=datetime.now(timezone.utc),
+                        reference_time=reference_time,
                         entity_types=self._entity_types,
                         uuid=f.get('uuid') or None,
                         custom_extraction_instructions=EXTRACTION_INSTRUCTIONS,

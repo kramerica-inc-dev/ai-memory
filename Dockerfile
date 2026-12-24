@@ -134,3 +134,13 @@ RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-strict-group-id.py
 # patch. See patch-mcp-optional-group-id.py.
 COPY patch-mcp-optional-group-id.py /tmp/patch-mcp-optional-group-id.py
 RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-optional-group-id.py
+
+# VALID_AT ON add_memory (dating): an optional ISO 8601 date or date-time for when the content
+# held ("status as of ..."). Validated fail-closed by normalize_valid_at in the durable queue
+# (installed above as services/queue_service.py, which the patched server imports, so a build
+# without the durable queue fails at start-up instead of dropping the argument) and used as the
+# episode's reference_time; without it the queue dates the episode by its submission time.
+# See patch-mcp-valid-at.py and docs/dating.md.
+COPY patch-mcp-valid-at.py /tmp/patch-mcp-valid-at.py
+RUN /app/mcp/.venv/bin/python /tmp/patch-mcp-valid-at.py \
+    && cd /app/mcp/src && /app/mcp/.venv/bin/python -c "from services.queue_service import normalize_valid_at; assert normalize_valid_at('2026-12-02') == '2026-12-02T00:00:00+00:00'"

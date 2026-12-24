@@ -22,6 +22,7 @@ Runs INSIDE the graphiti-mcp container. Invoke via `memctl enqueue …`, or dire
 """
 import sys, os, json, asyncio, argparse, hashlib
 from collections import Counter
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 import redis.asyncio as aioredis
 
@@ -80,6 +81,7 @@ async def main():
                 "group_id": grp, "name": rec["name"], "content": rec["content"],
                 "source_description": rec.get("source_description", ""),
                 "source": "text", "uuid": "", "key": key, "attempt": "0",
+                "submitted_at": datetime.now(timezone.utc).isoformat(),
             })
             enq[grp] += 1
         depth = await r.xlen(QUEUE)
