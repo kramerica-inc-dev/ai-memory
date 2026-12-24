@@ -436,7 +436,8 @@ class QueueService:
             provenance = fallback or ','.join(other)
             if provenance:
                 via = 'queue' if fallback else 'llm'
-                await self._log_fallback(f, provenance, via)
+                episode_uuid = getattr(getattr(result, 'episode', None), 'uuid', '') or ''
+                await self._log_fallback(f, provenance, via, episode_uuid)
                 logger.warning(f'Episode {f.get("name", "?")[:60]!r} for group {group_id} '
                                f'extracted with fallback model {provenance!r} ({via} fallback after '
                                f'a refusal of {configured if not fallback else primary!r})')
@@ -487,13 +488,14 @@ class QueueService:
         except Exception as e:  # noqa: BLE001 — the episode landed; only the marker is missing
             logger.error(f'fallback provenance: could not mark episode {getattr(episode, "uuid", "?")}: {e}')
 
-    async def _log_fallback(self, f: dict, model: str, via: str) -> None:
+    async def _log_fallback(self, f: dict, model: str, via: str, episode_uuid: str = '') -> None:
         """Provenance of a fallback extraction, next to the marker in source_description."""
         assert self._redis is not None
         try:
             await self._redis.xadd(FALLBACK_LOG, {
                 'group_id': f.get('group_id', ''), 'name': f.get('name', ''),
-                'uuid': f.get('uuid', ''), 'key': f.get('key', ''), 'model': model, 'via': via,
+                'uuid': episode_uuid or f.get('uuid', ''), 'key': f.get('key', ''), 'model': model,
+                'via': via,
                 'ts': datetime.now(timezone.utc).isoformat(),
             }, maxlen=FALLBACK_LOG_MAXLEN, approximate=True)
         except Exception as e:  # noqa: BLE001 — provenance log must not fail a landed episode

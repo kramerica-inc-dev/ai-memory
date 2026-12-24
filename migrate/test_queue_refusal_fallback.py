@@ -268,7 +268,7 @@ class RefusalFallbackTest(unittest.TestCase):
         self.assertEqual(ep.source_description, 'sessie [llm-fallback: claude-sonnet-5-6]')
         self.assertEqual(ep.saved_with, [('driver-personal', 'sessie [llm-fallback: claude-sonnet-5-6]')])
         log = r.streams[qsd.FALLBACK_LOG][0][1]
-        self.assertEqual((log['model'], log['via']), ('claude-sonnet-5-6', 'llm'))
+        self.assertEqual((log['model'], log['via'], log['uuid']), ('claude-sonnet-5-6', 'llm', 'ep-1'))
         self.assertEqual(logging.getLogger(qsd.LLM_LOGGER).handlers, [])                       # detached
 
     def test_configured_model_only_leaves_episode_unmarked(self):
