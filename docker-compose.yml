@@ -102,6 +102,9 @@ services:
       # unscrubbed pass-through. Empty = gate OFF (content is ingested as-is).
       - SANITIZER_URL=${SANITIZER_URL:-}
       - SANITIZER_DEPTH=${SANITIZER_DEPTH:-quick}
+      # Refusal fallback: a model name (or gateway alias) the durable queue switches the
+      # extraction client to for an episode the primary model refused. Empty = off.
+      - AIMEM_REFUSAL_FALLBACK_MODEL=${AIMEM_REFUSAL_FALLBACK_MODEL:-}
       # MUST match the embedder dimension, else vector search breaks after a FalkorDB restart
       - EMBEDDING_DIM=${EMBEDDER_DIMENSIONS:-768}
     volumes:

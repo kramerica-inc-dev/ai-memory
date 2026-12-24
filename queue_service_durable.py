@@ -36,6 +36,21 @@ This replacement keeps the exact public interface of the original QueueService b
     prompts) from a text file named by AIMEM_EXTRACTION_INSTRUCTIONS_FILE; unset or empty
     = no instructions, the request is unchanged.
 
+  - routes refusals to a fallback model instead of repeating them: when the extraction
+    LLM declines an episode (reason `refusal`: Claude's safety classifiers answer with
+    stop_reason=refusal, which the client patch raises as a content-policy error), the
+    next attempt runs the whole episode on AIMEM_REFUSAL_FALLBACK_MODEL (a model name or
+    gateway alias served by the same client, e.g. `extractie-terugval`). A refusal on the
+    fallback, or a second refusal without a fallback, goes to the dead-letter at once
+    instead of after MAX_ATTEMPTS identical tries. An episode extracted by the fallback
+    carries its model in source_description (`[llm-fallback: <model>]`), in the log and
+    in the stream `aimem:llm-fallback`, so its provenance stays traceable.
+    The same marker is set when the fallback happens further down, per LLM call (a gateway
+    such as LiteLLM with content_policy_fallbacks, or the API's server-side fallback): the
+    LLM client logs one `aimem-llm ... model=<served model>` line per call
+    (patch-anthropic-effort.py in the deploy), and a served model other than the configured
+    one marks the episode after it landed.
+
 Installed by the Dockerfile as /app/mcp/src/services/queue_service.py. The companion
 patch-durable-queue.py passes entity_types to initialize() at the server call site.
 """
@@ -47,6 +62,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import urllib.request
 from pathlib import Path
 from collections.abc import Awaitable, Callable
@@ -63,6 +79,7 @@ STREAM = 'aimem:queue'
 DEAD = 'aimem:dead'
 PROCESSED_PREFIX = 'aimem:processed:'    # per-group idempotency sets (see _processed_set)
 HEARTBEAT = 'aimem:heartbeat:consumer'   # {state, ts, count, name}, refreshed each step
+FALLBACK_LOG = 'aimem:llm-fallback'      # one entry per episode extracted by the fallback model
 WRITER_LOCK = 'aimem:writer-lock'        # held by bulk_ingest during a mass run
 GROUP = 'workers'
 CONSUMER = 'main'
@@ -78,6 +95,18 @@ SANITIZER_DEPTH = os.environ.get('SANITIZER_DEPTH', 'quick')
 # so the container start): a run that silently lost its instructions would look like one that
 # had them.
 EXTRACTION_INSTRUCTIONS_FILE = os.environ.get('AIMEM_EXTRACTION_INSTRUCTIONS_FILE', '').strip()
+# Refusal fallback. The model name the queue puts on the LLM client for an episode the primary
+# model refused; it goes through the same client (same base URL and key), so behind a gateway it
+# is a route alias. Empty = no fallback: a refusal gets one more try on the primary model (refusals
+# are stochastic) and then goes to the dead-letter.
+REFUSAL_FALLBACK_MODEL = os.environ.get('AIMEM_REFUSAL_FALLBACK_MODEL', '').strip()
+REFUSAL_MAX_ATTEMPTS = 2   # without a fallback: the first try plus one retry on the primary model
+FALLBACK_LOG_MAXLEN = 1000
+# The LLM client's per-call log line (`aimem-llm path=... model=<served model> ...`). Collected
+# from the graphiti_core.llm_client logger hierarchy while one episode runs, which is unambiguous
+# because episodes run strictly one at a time.
+LLM_LOGGER = 'graphiti_core.llm_client'
+_SERVED_MODEL = re.compile(r'\baimem-llm\b.*?\bmodel=(\S+)')
 
 
 def _load_extraction_instructions(path: str) -> str | None:
@@ -115,7 +144,8 @@ _FAILURE_MARKERS = (
     ('rate_limit', ('rate limit', '429', 'overloaded', '529', 'quota', 'temporarily')),
     ('timeout', ('timeout', 'timed out')),
     ('connection', ('connection', 'econnrefused', 'connect')),
-    ('refusal', ('refusalerror', 'content policy', 'blocked by')),
+    ('refusal', ('refusalerror', 'content policy', 'content_policy', 'contentpolicy',
+                 'safeguard refusal', 'stop_reason=refusal', 'blocked by')),
     ('validation', ('validation error', 'field required', 'pydantic', 'value_error')),
 )
 
@@ -126,6 +156,37 @@ def _classify_failure(msg: str) -> str:
         if any(n in m for n in needles):
             return tag
     return 'other'
+
+
+class _ServedModels(logging.Handler):
+    """Collects the served model of every `aimem-llm` line logged during one add_episode."""
+
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.models: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            m = _SERVED_MODEL.search(record.getMessage())
+        except Exception:  # noqa: BLE001 — a log handler must never raise
+            return
+        if m:
+            self.models.append(m.group(1))
+
+
+def _fallback_marker(model: str) -> str:
+    """Suffix on source_description of an episode the fallback model extracted."""
+    return f' [llm-fallback: {model}]'
+
+
+def _refusal_step(on_fallback: bool, attempt: int, fallback_model: str) -> str:
+    """What follows a refusal: 'fallback' (next attempt on the fallback model), 'retry' (once
+    more on the primary model, only without a fallback) or 'dead' (dead-letter now)."""
+    if on_fallback:
+        return 'dead'
+    if fallback_model:
+        return 'fallback'
+    return 'retry' if attempt + 1 < REFUSAL_MAX_ATTEMPTS else 'dead'
 
 
 class QueueService:
@@ -164,6 +225,9 @@ class QueueService:
             digest = hashlib.sha256(EXTRACTION_INSTRUCTIONS.encode('utf-8')).hexdigest()[:12]
             logger.info(f'Extraction instructions ACTIVE: {EXTRACTION_INSTRUCTIONS_FILE} '
                         f'({len(EXTRACTION_INSTRUCTIONS)} chars, sha256 {digest})')
+        if REFUSAL_FALLBACK_MODEL:
+            logger.info(f'Refusal fallback ACTIVE: a refused episode is retried on '
+                        f'{REFUSAL_FALLBACK_MODEL!r}')
         if SANITIZER_URL:
             logger.info(f'Hygiene gate ACTIVE: content sanitized via {SANITIZER_URL} '
                         f'(depth={SANITIZER_DEPTH}) before extraction')
@@ -316,47 +380,124 @@ class QueueService:
             episode_type = EpisodeType[f.get('source', 'text')]
         except KeyError:
             episode_type = EpisodeType.text
+        # An entry the primary model refused carries llm=fallback (set below); it stays on the
+        # fallback model for every later attempt, also after a transient error.
+        fallback = f.get('llm', '') == 'fallback' and REFUSAL_FALLBACK_MODEL or ''
+        source_description = f.get('source_description', '')
+        if fallback:
+            source_description += _fallback_marker(fallback)
         try:
             logger.info(f'Processing episode {f.get("name", "?")[:60]!r} for group {group_id} '
-                        f'(attempt {attempt + 1})')
+                        f'(attempt {attempt + 1}'
+                        + (f', fallback model {fallback!r}' if fallback else '') + ')')
             # Heartbeat BEFORE the (up to minutes-long) add_episode, so a slow episode
             # is distinguishable from a hang: readers see state=processing + a fresh ts.
             await self._heartbeat('processing', f.get('name', ''))
             content = await self._sanitize(f.get('content', ''))
             async with self._exec_lock:
-                await self._graphiti_client.add_episode(
-                    name=f.get('name', ''),
-                    episode_body=content,
-                    source_description=f.get('source_description', ''),
-                    source=episode_type,
-                    group_id=group_id,
-                    reference_time=datetime.now(timezone.utc),
-                    entity_types=self._entity_types,
-                    uuid=f.get('uuid') or None,
-                    custom_extraction_instructions=EXTRACTION_INSTRUCTIONS,
-                )
+                # The model is swapped on the shared client for this one episode and restored in
+                # `finally`. Safe because every LLM call of the server runs under _exec_lock.
+                llm = getattr(self._graphiti_client, 'llm_client', None) if fallback else None
+                if fallback and not hasattr(llm, 'model'):
+                    # never mark an episode as fallback-extracted that the primary model extracted
+                    raise RuntimeError('refusal fallback: the graphiti client has no llm_client.model')
+                primary = getattr(llm, 'model', None)
+                if llm is not None:
+                    llm.model = fallback
+                configured = getattr(getattr(self._graphiti_client, 'llm_client', None), 'model', None)
+                served = _ServedModels()
+                llm_logger = logging.getLogger(LLM_LOGGER)
+                llm_logger.addHandler(served)
+                try:
+                    result = await self._graphiti_client.add_episode(
+                        name=f.get('name', ''),
+                        episode_body=content,
+                        source_description=source_description,
+                        source=episode_type,
+                        group_id=group_id,
+                        reference_time=datetime.now(timezone.utc),
+                        entity_types=self._entity_types,
+                        uuid=f.get('uuid') or None,
+                        custom_extraction_instructions=EXTRACTION_INSTRUCTIONS,
+                    )
+                finally:
+                    llm_logger.removeHandler(served)
+                    if llm is not None:
+                        llm.model = primary
+                # A model other than the configured one answered a call: a fallback below the
+                # queue (gateway or API). Mark the landed episode as the queue marks its own.
+                other = sorted({m for m in served.models if m and m != configured})
+                if other and not fallback:
+                    await self._mark_episode(result, ','.join(other))
             if key:
                 await self._redis.sadd(_processed_set(group_id), key)
             await self._ack(entry_id)
             self._count += 1
+            provenance = fallback or ','.join(other)
+            if provenance:
+                via = 'queue' if fallback else 'llm'
+                await self._log_fallback(f, provenance, via)
+                logger.warning(f'Episode {f.get("name", "?")[:60]!r} for group {group_id} '
+                               f'extracted with fallback model {provenance!r} ({via} fallback after '
+                               f'a refusal of {configured if not fallback else primary!r})')
             logger.info(f'Successfully processed episode for group {group_id}')
         except Exception as e:  # noqa: BLE001
             msg = str(e)
+            reason = _classify_failure(msg)
             transient = any(m in msg.lower() for m in TRANSIENT_MARKERS)
             logger.error(f'Failed to process episode for group_id {group_id} '
-                         f'(attempt {attempt + 1}, transient={transient}): {msg[:200]}')
-            if attempt + 1 >= MAX_ATTEMPTS:
-                reason = _classify_failure(msg)
-                await self._redis.xadd(DEAD, {**f, 'error': msg[:500], 'reason': reason,
-                                              'failed_at': datetime.now(timezone.utc).isoformat()})
-                await self._ack(entry_id)
-                logger.error(f'Episode moved to dead-letter stream {DEAD} '
-                             f'after {attempt + 1} attempts (reason={reason})')
+                         f'(attempt {attempt + 1}, transient={transient}, reason={reason}'
+                         + (f', fallback model {fallback!r}' if fallback else '') + f'): {msg[:200]}')
+            requeue = {**f, 'attempt': str(attempt + 1)}
+            if reason == 'refusal':
+                step = _refusal_step(bool(fallback), attempt, REFUSAL_FALLBACK_MODEL)
+                if step == 'fallback':
+                    requeue['llm'] = 'fallback'
+                    logger.warning(f'Refusal on the primary model; next attempt on fallback '
+                                   f'model {REFUSAL_FALLBACK_MODEL!r}')
+                elif step == 'dead':
+                    await self._dead_letter(entry_id, f, msg, reason, attempt)
+                    return
+            elif attempt + 1 >= MAX_ATTEMPTS:
+                await self._dead_letter(entry_id, f, msg, reason, attempt)
                 return
             # Requeue with attempt+1, then back off — long enough to ride out rate limits.
-            await self._redis.xadd(STREAM, {**f, 'attempt': str(attempt + 1)})
+            await self._redis.xadd(STREAM, requeue)
             await self._ack(entry_id)
             await asyncio.sleep(min(30 * (attempt + 1), 300) if transient else 5)
+
+    async def _dead_letter(self, entry_id: str, f: dict, msg: str, reason: str, attempt: int) -> None:
+        assert self._redis is not None
+        await self._redis.xadd(DEAD, {**f, 'error': msg[:500], 'reason': reason,
+                                      'failed_at': datetime.now(timezone.utc).isoformat()})
+        await self._ack(entry_id)
+        logger.error(f'Episode moved to dead-letter stream {DEAD} '
+                     f'after {attempt + 1} attempts (reason={reason})')
+
+    async def _mark_episode(self, result: Any, model: str) -> None:
+        """Append the fallback marker to source_description of an episode that already landed,
+        through graphiti's own EpisodicNode.save (an upsert on the uuid)."""
+        episode = getattr(result, 'episode', None)
+        if episode is None:
+            logger.error('fallback provenance: add_episode returned no episode; marker not set')
+            return
+        try:
+            episode.source_description = (episode.source_description or '') + _fallback_marker(model)
+            await episode.save(self._graphiti_client.driver)
+        except Exception as e:  # noqa: BLE001 — the episode landed; only the marker is missing
+            logger.error(f'fallback provenance: could not mark episode {getattr(episode, "uuid", "?")}: {e}')
+
+    async def _log_fallback(self, f: dict, model: str, via: str) -> None:
+        """Provenance of a fallback extraction, next to the marker in source_description."""
+        assert self._redis is not None
+        try:
+            await self._redis.xadd(FALLBACK_LOG, {
+                'group_id': f.get('group_id', ''), 'name': f.get('name', ''),
+                'uuid': f.get('uuid', ''), 'key': f.get('key', ''), 'model': model, 'via': via,
+                'ts': datetime.now(timezone.utc).isoformat(),
+            }, maxlen=FALLBACK_LOG_MAXLEN, approximate=True)
+        except Exception as e:  # noqa: BLE001 — provenance log must not fail a landed episode
+            logger.error(f'Could not write {FALLBACK_LOG}: {e}')
 
     async def _ack(self, entry_id: str) -> None:
         assert self._redis is not None

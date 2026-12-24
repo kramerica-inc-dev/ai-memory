@@ -41,6 +41,11 @@ edits — via a small control plane (`memctl.sh` + `profiles/`).
   `POST /api/sanitize` service; a ready-made one is
   [secret-sanitizer](https://github.com/kramerica-inc-dev/secret-sanitizer) — set `SANITIZER_URL`
   to point at it (or bring your own). See `sanitize_ingest.py` and `docs/DEPLOY.md`.
+- **Refusal fallback.** When the extraction model declines an episode (`stop_reason=refusal`),
+  the durable queue retries it once on `AIMEM_REFUSAL_FALLBACK_MODEL` instead of repeating the
+  refusal; a second refusal dead-letters at once. Fallback-extracted episodes carry
+  `[llm-fallback: <model>]` in their `source_description` and an entry in the stream
+  `aimem:llm-fallback`. Empty = off (one retry on the primary model, then the dead-letter).
 - **Model names are examples.** The `gpt-5.4-mini` / `claude-sonnet-5` / `gemini-2.5-flash` /
   `bge-m3` defaults are just presets — you pick your own provider + model per profile/env. See
   "Choosing your models" in `docs/DEPLOY.md`.
