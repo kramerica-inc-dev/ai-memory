@@ -195,7 +195,13 @@ Completions endpoint does not speak (404) — verify, or route via an OpenAI-com
   self-heal plus alerting on invariant violations, dead-lettered episodes, and queue backlog
   (nonzero exit → let your scheduler mail you the run details). It suppresses the orphan sweep
   while an ingest is active (writer lock held or backlog > 0), so a scheduled run never deletes
-  mid-extraction entities.
+  mid-extraction entities. A dead-letter entry is a finding (exit 1) for its first 24 hours
+  (`DEAD_LETTER_REVIEW_AFTER_H`, on `failed_at`); after that it moves to a `REVIEW dead-letter:`
+  line and stops counting, so one unreplayed episode cannot keep a daily alert red for weeks.
+  Exit 2 (critical) and exit 1 (finding) are distinct on purpose: a monitor that only knows
+  "nonzero" cannot tell a new outage from an old finding. `reconcile.py` ends with one
+  `→ summary: critical=… | findings=… | review=…` line of fixed labels (no graph content) that a
+  scheduler can forward as the alert text.
 
 ## Mass ingest / onboarding
 

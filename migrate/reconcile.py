@@ -22,7 +22,14 @@ Global:
      vectors are invalid for the live embedder; searches will silently degrade.
   5. dead-letter depth — episodes parked in `aimem:dead` after exhausting their
      retries (durable queue). They are safe but INERT until an operator inspects
-     and replays them; any nonzero count is a finding.
+     and replays them. An entry is a finding while it is FRESH (its `failed_at` less
+     than DEAD_LETTER_REVIEW_AFTER_H, default 24h, ago); after that it is reported on a
+     `REVIEW dead-letter:` line with count and reasons and no longer counts in the exit
+     code. One refused episode used to keep a daily monitor red for as long as nobody
+     replayed it (2026-12-14 .. 12-24), which hid the CRITICAL that arrived on top of it.
+     Daily runs 24h apart see every new entry as fresh exactly once. An entry whose age
+     cannot be read (no failed_at, no parseable stream id, or the server-side read failed)
+     stays a finding: never green on what could not be observed.
   6. queue backlog — `aimem:queue` length above QUEUE_BACKLOG_WARN (default 50)
      means the consumer is stalled or the provider is degraded.
   7. reachability — FalkorDB must answer PING; an unreachable DB is CRITICAL
@@ -59,7 +66,12 @@ Artifact-level reconciliation (ledger vs landed chunks) lives in verify_index.py
 run that alongside this when artifact completeness matters.
 For scheduling, reconcile-cron.sh wraps this with logging + a DSM notification.
 
-Exit codes: 0 = clean · 1 = findings (fixable/informational) · 2 = critical.
+Exit codes: 0 = clean (REVIEW lines possible) · 1 = findings (fixable/informational) ·
+2 = critical.
+
+Last line before the verdict, when anything was flagged: `→ summary: critical=… | findings=…
+| review=…` — short, fixed labels per check (never graph content, URLs or error text), for a
+scheduler that forwards one line to a monitor (reconcile-cron.sh → Uptime Kuma).
 
 Config (env, or memctl.conf next to the repo root via mapping_config.apply_conf):
   MEMORY_HOST  SSH target "user@host"; empty = local docker.
@@ -67,6 +79,8 @@ Config (env, or memctl.conf next to the repo root via mapping_config.apply_conf)
   DOCKER       Docker binary on the target (default: docker).
   FALKOR_SVC   FalkorDB container name (default: ai-memory-falkordb-1).
   MCP_SVC      graphiti-mcp container name (default: ai-memory-graphiti-mcp-1).
+  DEAD_LETTER_REVIEW_AFTER_H  age (hours, on failed_at) after which a dead-letter entry
+               moves from finding to REVIEW (default: 24).
 
 Usage:
   python3 migrate/reconcile.py            # report only
@@ -80,6 +94,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -100,6 +115,24 @@ WRITER_LOCK = "aimem:writer-lock"
 HEARTBEAT = "aimem:heartbeat:consumer"
 BACKLOG_WARN = int(os.environ.get("QUEUE_BACKLOG_WARN", "50"))
 STALL_WARN = int(os.environ.get("CONSUMER_STALL_WARN", "600"))  # s; > worst-case episode
+DEAD_REVIEW_AFTER_H = float(os.environ.get("DEAD_LETTER_REVIEW_AFTER_H", "24"))
+DL_SENTINEL = "AIMEMDL|"
+# Server-side projection of the dead-letter stream to `id|failed_at|reason` per entry. The
+# entries carry the full episode content, which can span lines and must not pass through
+# here at all; Lua returns only the three short fields. The sentinel is built as
+# "AIMEM".."DL|" so an echoed script could never match itself. Passed inside a
+# SINGLE-quoted shell argument (bash -c / ssh), so it must not contain a single quote.
+DEAD_LUA = (
+    'local o={} '
+    'for _,e in ipairs(redis.call("XRANGE",KEYS[1],"-","+","COUNT",10000)) do '
+    'local f,a,r=e[2],"","" '
+    'for i=1,#f,2 do '
+    'if f[i]=="failed_at" then a=f[i+1] elseif f[i]=="reason" then r=f[i+1] end '
+    'end '
+    'o[#o+1]="AIMEM".."DL|"..e[1].."|"..a.."|"..r '
+    'end '
+    'return o'
+)
 TS_SENTINEL = "AIMEMTS|"
 # Days without a single new episode in ANY namespace before that is reported. NOT a guessed
 # number: measured over the created_at spread of the 887 episodes actually in the graphs
@@ -220,6 +253,54 @@ def _parse_ts(s: str) -> datetime | None:
         return datetime.fromtimestamp(v, tz=timezone.utc)
     except (ValueError, OSError):
         return None
+
+
+def _dead_letter_entries() -> list[tuple[str, str, str]] | None:
+    """(stream id, failed_at, reason) per dead-letter entry; None when the read failed."""
+    out = _redis(f"EVAL '{DEAD_LUA}' 1 {DEAD_STREAM}")
+    rows = []
+    for line in out.splitlines():
+        i = line.find(DL_SENTINEL)
+        if i < 0:
+            continue
+        parts = line[i + len(DL_SENTINEL):].rstrip().split("|")
+        if len(parts) >= 3:
+            rows.append((parts[0], parts[1], parts[2]))
+    return rows if rows else None
+
+
+def _dead_letter_split(entries: list[tuple[str, str, str]], now: datetime,
+                       review_after_h: float) -> tuple[Counter, Counter]:
+    """Split dead-letter entries into (fresh, old) reason counters.
+
+    Age is taken from failed_at; a missing/unparseable failed_at falls back to the stream id
+    (epoch-ms of the XADD into the dead-letter, written in the same breath as failed_at).
+    An entry whose age cannot be read at all counts as fresh.
+    """
+    fresh: Counter = Counter()
+    old: Counter = Counter()
+    for eid, failed_at, reason in entries:
+        at = _parse_ts(failed_at)
+        if at is None:
+            ms = eid.split("-", 1)[0]
+            at = (datetime.fromtimestamp(int(ms) / 1000.0, tz=timezone.utc)
+                  if ms.isdigit() and int(ms) > 0 else None)
+        tag = re.sub(r"[^a-z0-9_-]", "", (reason or "other").lower())[:20] or "other"
+        if at is not None and (now - at).total_seconds() > review_after_h * 3600:
+            old[tag] += 1
+        else:
+            fresh[tag] += 1
+    return fresh, old
+
+
+def _reasons(c: Counter) -> str:
+    return " ".join(f"{k}={v}" for k, v in sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _label(line: str) -> str:
+    """Short, content-free label of a ✗ line: its upper-case head ("MCP NOT RUNNING")."""
+    m = re.search(r"✗ ([A-Z][A-Z0-9 -]*[A-Z0-9])", line)
+    return m.group(1) if m else "UNLABELLED"
 
 
 def _sanitizer_probe() -> tuple[str, str, str]:
@@ -370,9 +451,13 @@ def main(argv) -> int:
     groups = load_mapping().groups
     findings = 0
     critical = 0
+    crit_l: list[str] = []   # short labels for the summary line — never graph content
+    find_l: list[str] = []
+    review_l: list[str] = []
 
     if "PONG" not in _redis("PING"):
         print("✗ CRITICAL: FalkorDB unreachable (no PONG) — nothing can be verified")
+        print("→ summary: critical=FalkorDB UNREACHABLE")
         return 2
 
     # An active ingest (writer lock held, or a nonzero backlog) means entities can exist
@@ -399,13 +484,16 @@ def main(argv) -> int:
         if foreign:
             line += "   ✗ CROSS-GROUP LEAK — queue lock regressed or unpatched writer active"
             critical += 1
+            crit_l.append(f"CROSS-GROUP LEAK {g}")
         if orphans:
             findings += 1
+            find_l.append(f"orphans {g}={orphans}")
             if fix:
                 _redis(f'GRAPH.QUERY {g} "MATCH (n:Entity) WHERE NOT (n)<-[:MENTIONS]-() DETACH DELETE n"')
                 line += f"   → swept {orphans} orphans"
         if pending:
             findings += 1
+            find_l.append(f"pending embeddings {g}={pending}")
         print(line)
 
     # write-path health (durable queue) — surface parked/stalled work early
@@ -428,6 +516,7 @@ def main(argv) -> int:
                 print(f"  ✗ STALL: consumer stuck 'processing' for {int(age)}s (> {STALL_WARN}s) "
                       f"— check the graphiti-mcp logs")
                 findings += 1
+                find_l.append("STALL consumer")
         except Exception:  # noqa: BLE001
             pass
 
@@ -440,15 +529,18 @@ def main(argv) -> int:
         print("  · hygiene gate OFF: SANITIZER_URL empty in the MCP container — episodes are "
               "ingested UNSANITIZED (secrets/PII reach the extraction LLM and the graph)")
         findings += 1
+        find_l.append("hygiene gate OFF")
     elif san_state == "unknown":
         print(f"  ✗ SANITIZER UNOBSERVED: {san_detail} — the gate's state is unknown, which "
               f"must not read as green (see check 8)")
         findings += 1
+        find_l.append("SANITIZER UNOBSERVED")
     else:
         print(f"  ✗ SANITIZER {'BROKEN' if san_state == 'bad' else 'UNREACHABLE'}: "
               f"{san_url}/api/sanitize — {san_detail} — the write path is fail-closed, so "
               f"every add_memory exhausts its retries and parks in {DEAD_STREAM}")
         critical += 1
+        crit_l.append("SANITIZER BROKEN" if san_state == "bad" else "SANITIZER UNREACHABLE")
 
     # container liveness — the process itself, not what it wrote: every invariant above held
     # for the 2.5 days the log driver was wedged (2026-10-07..10) and the MCP then went 502.
@@ -456,8 +548,10 @@ def main(argv) -> int:
         print(f"  {line}")
         if sev == "critical":
             critical += 1
+            crit_l.append(_label(line))
         elif sev == "finding":
             findings += 1
+            find_l.append(_label(line))
 
     # throughput — nothing landing is the failure mode the other invariants cannot see: they
     # all hold perfectly on a graph that simply stopped growing.
@@ -471,6 +565,7 @@ def main(argv) -> int:
         print("  ✗ THROUGHPUT UNKNOWN: no Episodic node with a parseable created_at in any "
               f"namespace — cannot tell whether anything is landing; {enq_txt}")
         findings += 1
+        find_l.append("THROUGHPUT UNKNOWN")
     else:
         age_d = (now - newest).total_seconds() / 86400
         stamp = newest.strftime("%Y-%m-%dT%H:%MZ")
@@ -505,6 +600,7 @@ def main(argv) -> int:
                   f"dead-letter={dead if dead is not None else '?'} "
                   f"sanitizer={san_state} — {verdict}")
             findings += 1
+            find_l.append(f"NO THROUGHPUT {age_d:.1f}d")
         else:
             print(f"  ✓ throughput: newest episode {age_d:.1f}d ago ({stamp}, {newest_group}); "
                   f"{enq_txt}")
@@ -524,30 +620,59 @@ def main(argv) -> int:
         print(f"  ✗ PERSISTENCE: last BGSAVE status '{rdb_status}' (not ok) — check disk/memory "
               f"(stop-writes is off, so this no longer blocks writes)")
         critical += 1
+        crit_l.append("PERSISTENCE BGSAVE")
     if aof_status and aof_status != "ok":
         print(f"  ✗ PERSISTENCE: AOF last-write status '{aof_status}' (not ok) — durability at risk")
         critical += 1
+        crit_l.append("PERSISTENCE AOF")
 
     if dead:
-        print(f"  ✗ DEAD-LETTER: {dead} episode(s) parked in {DEAD_STREAM} — not lost, but "
-              f"inert until replayed (inspect: XRANGE {DEAD_STREAM} - +)")
-        findings += 1
+        # 24-hour rule: a fresh entry is a finding, an older one is review material. Without
+        # it one refused episode kept the daily monitor red until someone replayed it.
+        entries = _dead_letter_entries()
+        if entries is None:
+            fresh, old = Counter({"unknown": dead}), Counter()
+            age_note = " (age unreadable — counted as new)"
+        else:
+            fresh, old = _dead_letter_split(entries, now, DEAD_REVIEW_AFTER_H)
+            age_note = ""
+        win = f"{DEAD_REVIEW_AFTER_H:g}h"
+        if fresh:
+            n = sum(fresh.values())
+            print(f"  ✗ DEAD-LETTER: {n} episode(s) parked in {DEAD_STREAM} within the last {win}"
+                  f"{age_note} ({_reasons(fresh)}) — not lost, but inert until replayed "
+                  f"(inspect: memctl dead-letter --list)")
+            findings += 1
+            find_l.append(f"DEAD-LETTER {n} new ({_reasons(fresh)})")
+        if old:
+            n = sum(old.values())
+            print(f"REVIEW dead-letter: {n} episode(s) parked in {DEAD_STREAM} for more than "
+                  f"{win} ({_reasons(old)}) — not counted in the exit code; inspect with "
+                  f"memctl dead-letter --list, then replay or purge")
+            review_l.append(f"DEAD-LETTER {n} older than {win} ({_reasons(old)})")
     if queued is not None and queued > BACKLOG_WARN:
         print(f"  ✗ BACKLOG: {queued} queued episodes (> {BACKLOG_WARN}) — consumer stalled "
               f"or provider degraded; check the graphiti-mcp logs")
         findings += 1
+        find_l.append(f"BACKLOG {queued}")
 
     marker = _redis(f"GET {SPACE_KEY}").strip()
     live = _live_embedder()
     if not marker:
         print("  · embedding-space marker not set — run memctl switch/reindex once to record it")
         findings += 1
+        find_l.append("embedding-space marker not set")
     elif marker != live:
         print(f"  ✗ EMBEDDING-SPACE DRIFT: graphs='{marker}' vs live='{live}' — stored vectors invalid")
         critical += 1
+        crit_l.append("EMBEDDING-SPACE DRIFT")
     else:
         print(f"  ✓ embedding space consistent ({marker})")
 
+    parts = [f"{k}={', '.join(v)}" for k, v in
+             (("critical", crit_l), ("findings", find_l), ("review", review_l)) if v]
+    if parts:
+        print(f"→ summary: {' | '.join(parts)}")
     if critical:
         print(f"→ CRITICAL: {critical} invariant(s) broken — stop bulk writes, investigate first")
         return 2
