@@ -81,7 +81,9 @@ NEW_NODES = (
     "        # Use the search_ method with node search config\n"
     "        from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF\n"
     "\n"
-    "        from mcp_search_merge import merge_nodes, query_vector_for\n"
+    "        from mcp_search_merge import merge_nodes, query_vector_for, with_query_once\n"
+    "\n"
+    "        client = with_query_once(client)  # one query embedding for all graphs\n"
     "\n"
     "        # PATCH (ai-memory): on FalkorDB every group_id is its own graph, but the\n"
     "        # shared driver stays bound to default_db (or the last-written group), so\n"
@@ -148,7 +150,9 @@ OLD_FACTS = (
     "        )\n"
 )
 NEW_FACTS = (
-    "        from mcp_search_merge import merge_facts, query_vector_for\n"
+    "        from mcp_search_merge import merge_facts, query_vector_for, with_query_once\n"
+    "\n"
+    "        client = with_query_once(client)  # one query embedding for all graphs\n"
     "\n"
     "        # PATCH (ai-memory): same wrong-graph routing as search_nodes — clone the\n"
     "        # driver per group and search that group's graph; without group_ids, fan\n"

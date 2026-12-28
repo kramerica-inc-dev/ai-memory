@@ -73,12 +73,14 @@ patch-mcp-episode-tools.py and patch-mcp-optional-group-id.py.
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import os
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from graphiti_core.embedder.client import EmbedderClient
 from graphiti_core.search.search_utils import (
     get_embeddings_for_edges,
     get_embeddings_for_nodes,
@@ -144,6 +146,45 @@ def _cosine(a: Sequence[float], b: Sequence[float]) -> float | None:
     if norm_a <= 0.0 or norm_b <= 0.0:
         return None
     return dot / math.sqrt(norm_a * norm_b)
+
+
+class QueryOnceEmbedder(EmbedderClient):
+    """Embeds each distinct input once and reuses the vector.
+
+    A read without group_ids runs one search per graph, and graphiti embeds the query again
+    in every one of them. On a CPU embedder those identical calls are most of the latency.
+    Failures are not remembered, so a later graph still gets its own attempt.
+    """
+
+    def __init__(self, embedder: Any):
+        self._embedder = embedder
+        self._vectors: dict[tuple[str, ...], list[float]] = {}
+
+    async def create(self, input_data: Any) -> list[float]:
+        if isinstance(input_data, str):
+            key: tuple[str, ...] = (input_data,)
+        elif isinstance(input_data, list) and all(isinstance(x, str) for x in input_data):
+            key = tuple(input_data)
+        else:
+            return await self._embedder.create(input_data=input_data)
+        if key not in self._vectors:
+            self._vectors[key] = await self._embedder.create(input_data=input_data)
+        return list(self._vectors[key])
+
+    async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
+        return await self._embedder.create_batch(input_data_list)
+
+
+def with_query_once(client: Any) -> Any:
+    """A per-request view of the Graphiti client that embeds the query only once.
+
+    Shallow copies: the shared client, which concurrent requests and the write queue use,
+    keeps its own embedder, and the remembered vectors go away with the request.
+    """
+    view = copy.copy(client)
+    view.embedder = QueryOnceEmbedder(client.embedder)
+    view.clients = client.clients.model_copy(update={'embedder': view.embedder})
+    return view
 
 
 async def query_vector_for(embedder: Any, query: str) -> list[float] | None:
